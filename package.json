@@ -1,6 +1,6 @@
 {
   "name": "kubernetes-secrets-cloud-sync",
-  "version": "0.16.0",
+  "version": "0.16.1",
   "author": "",
   "license": "MIT",
   "engines": {
@@ -19,9 +19,9 @@
     "@alicloud/kms20160120": "^3.3.2",
     "@alicloud/openapi-client": "^0.4.15",
     "@alicloud/tea-util": "^1.4.11",
-    "@aws-sdk/client-secrets-manager": "^3.1169.0",
-    "@devopsplaybook.io/otel-utils": "^1.14.2",
-    "@devopsplaybook.io/otel-utils-fastify": "^1.11.2",
+    "@aws-sdk/client-secrets-manager": "^3.1181.0",
+    "@devopsplaybook.io/otel-utils": "^1.14.5",
+    "@devopsplaybook.io/otel-utils-fastify": "^1.11.4",
     "@kubernetes/client-node": "^2.0.2",
     "@opentelemetry/api": "^1.10.0",
     "@smithy/node-http-handler": "^4.14.2",
@@ -36,14 +36,14 @@
     "@swc/jest": "^0.2.39",
     "@types/fs-extra": "^11.0.4",
     "@types/jest": "^30.0.0",
-    "@types/node": "^26.6.6",
+    "@types/node": "^26.6.11",
     "jest": "^30.5.2",
-    "oxlint": "^1.93.0",
+    "oxlint": "^1.96.0",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2"
   },
   "overrides": {
-    "glob": "14.0.6",
-    "minimatch": "11.0.8"
+    "glob": "14.0.7",
+    "minimatch": "11.0.10"
   }
 }
