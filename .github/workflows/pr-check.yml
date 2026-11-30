@@ -12,7 +12,7 @@ concurrency:
 
 jobs:
   pr-verify:
-    uses: devopsplaybook-io/common-utils/.github/workflows/reusable-pr-verify.yml@7cdda8f6000fab3c2597d14ab5c65c02790079e7  # main
+    uses: devopsplaybook-io/common-utils/.github/workflows/reusable-pr-verify.yml@574a859114c8cac9d963d9d32cefc8f47d30bfd4  # main
     with:
       node_app_directories: '["."]'
     secrets:
