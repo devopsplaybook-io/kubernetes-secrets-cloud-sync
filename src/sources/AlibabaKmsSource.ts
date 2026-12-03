@@ -127,11 +127,11 @@ export class AlibabaKmsSource extends BaseSecretSource {
     return this.buildResult(secretName, raw);
   }
 
-  isAvailable(): boolean {
+  isAvailable(config: Config = this.config): boolean {
     return !!(
-      this.config.ALIBABA_KMS_REGION &&
-      this.config.ALIBABA_KMS_ACCESS_KEY_ID &&
-      this.config.ALIBABA_KMS_ACCESS_KEY_SECRET
+      config.ALIBABA_KMS_REGION &&
+      config.ALIBABA_KMS_ACCESS_KEY_ID &&
+      config.ALIBABA_KMS_ACCESS_KEY_SECRET
     );
   }
 
@@ -167,7 +167,7 @@ export class AlibabaKmsSource extends BaseSecretSource {
         logger.warn(
           `Transient Alibaba KMS error for secret ${secretName} (${this.describeError(error)}); retry ${attempt + 1}/${MAX_ATTEMPTS} in ${delay}ms`,
         );
-        await this.sleep(delay);
+        await this.sleep(delay, signal);
       }
     }
   }
@@ -196,8 +196,8 @@ export class AlibabaKmsSource extends BaseSecretSource {
     });
   }
 
-  private abortError(signal: AbortSignal): Error {
-    return signal.reason instanceof Error
+  private abortError(signal: AbortSignal | undefined): Error {
+    return signal?.reason instanceof Error
       ? signal.reason
       : new Error("Sync cycle aborted");
   }
@@ -236,7 +236,23 @@ export class AlibabaKmsSource extends BaseSecretSource {
     );
   }
 
-  private sleep(ms: number): Promise<void> {
-    return new Promise((resolve) => setTimeout(resolve, ms));
+  /** Abortable, unref'd backoff so a cycle deadline interrupts a retry delay. */
+  private sleep(ms: number, signal?: AbortSignal): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(this.abortError(signal));
+        return;
+      }
+      const onAbort = () => {
+        clearTimeout(timer);
+        reject(this.abortError(signal));
+      };
+      const timer = setTimeout(() => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve();
+      }, ms);
+      timer.unref?.();
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
   }
 }

@@ -52,9 +52,9 @@ Cloud providers implement the `SecretSource` interface:
 
 1. `providerName` - matches the annotation suffix (e.g., `alibaba-kms`, `aws-secretsmanager`, `restic`)
 2. `init()` - called once at startup to authenticate/initialize the client
-3. `fetchSecret(secretName, options?)` - returns a `SecretFetchResult` with plaintext key-value data; `options.signal` is the cycle deadline signal and must abort in-flight work
-4. `isAvailable()` - returns true only when all required config is present
-5. `beginCycle(secretNames, options?)` / `endCycle()` - optional per-cycle hooks (Restic resolves its snapshot there); `beginCycle` receives the same abort signal
+3. `fetchSecret(secretName, options?)` - returns a `SecretFetchResult` with plaintext key-value data; `options.signal` is the cycle deadline signal and must abort in-flight work; `options.config` is the cycle's frozen config snapshot
+4. `isAvailable(config?)` - returns true only when all required config is present (pass the cycle snapshot, not the live config)
+5. `beginCycle(secretNames, options?)` / `endCycle()` - optional per-cycle hooks (Restic resolves its snapshot there); `beginCycle` receives the same abort signal and frozen config snapshot
 
 New providers extend `BaseSecretSource` which provides `validateSecretData()` and `buildResult()` helpers.
 
@@ -125,7 +125,9 @@ listens and never checks the binding.
 
 Configuration reload (deployment mode) polls `config.json` every 10s with a 1s
 debounce, serializes reloads, and reschedules cron when
-`SYNC_CRON_SCHEDULE` changes. Settings bound at construction time
+`SYNC_CRON_SCHEDULE` changes. Each cycle reads a frozen snapshot
+(`Config.snapshot()`) at start and passes it to sources, so a reload landing
+mid-cycle applies uniformly on the next cycle instead of mutating a running sync. Settings bound at construction time
 (`JOB_MODE`, prefixes, cloud regions/credentials, `LOG_LEVEL`, Kubernetes
 request timeout/retry settings, AWS SDK HTTP timeouts, `API_HOST`, `API_PORT`,
 `API_AUTH_TOKEN`, all `OPENTELEMETRY_*`) only log a value-free restart warning.

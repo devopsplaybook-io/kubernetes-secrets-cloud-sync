@@ -351,6 +351,31 @@ describe("ResticSource", () => {
         "restic snapshots returned no usable snapshot id",
       );
     });
+
+    it("dumps with the repository/password captured by beginCycle after a mid-cycle change", async () => {
+      const snap = config.snapshot();
+      const cycle = source.beginCycle(["db"], { config: snap });
+      completeSnapshotResolution([
+        { id: "snap-1", time: "2026-10-22T06:00:00Z" },
+      ]);
+      await cycle;
+
+      // A reload mutates the live config after the snapshot was resolved.
+      config.RESTIC_REPOSITORY = "s3:https://other.example.com/repo";
+      config.RESTIC_PASSWORD = "changed-pass";
+
+      const fetch = source.fetchSecret("db", { config: snap });
+      completeDump({ key: "value" });
+      await fetch;
+
+      const dumpOptions = spawn.mock.calls[1][2] as {
+        env: NodeJS.ProcessEnv;
+      };
+      expect(dumpOptions.env.RESTIC_REPOSITORY).toBe(
+        "s3:https://example.com/restic-repo",
+      );
+      expect(dumpOptions.env.RESTIC_PASSWORD).toBe("restic-pass");
+    });
   });
 
   describe("snapshot filters", () => {
@@ -796,6 +821,61 @@ describe("ResticSource", () => {
 
       await expect(fetch).rejects.toThrow("cycle deadline");
       expect(killSpy).toHaveBeenCalledWith(-12345, "SIGKILL");
+    });
+
+    it("aborts a retry backoff when the cycle deadline fires", async () => {
+      jest.useFakeTimers();
+      config.RESTIC_RETRIES = 1;
+      const controller = new AbortController();
+      const outcome = source
+        .fetchSecret("name-a", { signal: controller.signal })
+        .then(
+          () => ({ ok: true as const }),
+          (error: Error) => ({ ok: false as const, error }),
+        );
+
+      const first = spawnedChild(0);
+      first.stderr.emit("data", Buffer.from("temporary failure"));
+      first.emit("close", 1);
+
+      // Settle into the backoff without letting the delay elapse.
+      await jest.advanceTimersByTimeAsync(0);
+      expect(spawn).toHaveBeenCalledTimes(1);
+
+      controller.abort(new Error("cycle deadline"));
+      const result = await outcome;
+
+      expect(result.ok).toBe(false);
+      expect((result as { ok: false; error: Error }).error.message).toBe(
+        "cycle deadline",
+      );
+
+      // The backoff timer was cleared: no second spawn even after the delay.
+      await jest.advanceTimersByTimeAsync(5_000);
+      expect(spawn).toHaveBeenCalledTimes(1);
+    });
+
+    it("sleep unrefs its timer and rejects on abort", async () => {
+      const unref = jest.fn();
+      const setTimeoutSpy = jest
+        .spyOn(global, "setTimeout")
+        .mockImplementation(
+          (() => ({ unref })) as unknown as typeof setTimeout,
+        );
+      try {
+        const controller = new AbortController();
+        const sleep = (
+          source as unknown as {
+            sleep(ms: number, signal?: AbortSignal): Promise<void>;
+          }
+        ).sleep(1_000, controller.signal);
+        const expectation = expect(sleep).rejects.toThrow("aborted");
+        controller.abort(new Error("aborted"));
+        await expectation;
+        expect(unref).toHaveBeenCalledTimes(1);
+      } finally {
+        setTimeoutSpy.mockRestore();
+      }
     });
   });
 

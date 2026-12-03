@@ -48,15 +48,28 @@ describe("SecretSync", () => {
   const createMockConfig = (
     deleteOrphans: boolean = false,
     overrides: Partial<Config> = {},
-  ): Partial<Config> => ({
-    DELETE_ORPHANED_SECRETS: deleteOrphans,
-    ORPHAN_CLEANUP_DRY_RUN: false,
-    ORPHAN_CLEANUP_MAX_DELETIONS: 50,
-    SYNC_FETCH_CONCURRENCY: 4,
-    SYNC_WRITE_CONCURRENCY: 4,
-    SYNC_MAX_SECRETS_PER_ANNOTATION: 100,
-    ...overrides,
-  });
+  ): Partial<Config> => {
+    const base: Partial<Config> = {
+      DELETE_ORPHANED_SECRETS: deleteOrphans,
+      ORPHAN_CLEANUP_DRY_RUN: false,
+      ORPHAN_CLEANUP_MAX_DELETIONS: 50,
+      SYNC_FETCH_CONCURRENCY: 4,
+      SYNC_WRITE_CONCURRENCY: 4,
+      SYNC_MAX_SECRETS_PER_ANNOTATION: 100,
+      ...overrides,
+    };
+    // Cycles read a frozen snapshot; keep the mock's snapshot independent so a
+    // mid-cycle mutation of the live config is observable in tests.
+    base.snapshot = jest.fn(() => Object.freeze({ ...base }) as Config);
+    return base;
+  };
+
+  // A config literal that also supports the per-cycle snapshot contract.
+  const withSnapshot = (config: Record<string, unknown>): Config =>
+    ({
+      ...config,
+      snapshot: () => Object.freeze({ ...config }) as unknown as Config,
+    }) as unknown as Config;
 
   beforeEach(() => {
     jest.resetAllMocks();
@@ -92,6 +105,7 @@ describe("SecretSync", () => {
       expect(mockGetNamespaceSyncRequests).toHaveBeenCalledTimes(1);
       expect(mockSourceA.fetchSecret).toHaveBeenCalledWith("secret-a", {
         signal: expect.anything(),
+        config: expect.anything(),
       });
       expect(mockUpsertSecret).toHaveBeenCalledWith(
         "default",
@@ -203,10 +217,14 @@ describe("SecretSync", () => {
 
       expect(mockSourceA.fetchSecret).toHaveBeenCalledWith("secret-a", {
         signal: expect.anything(),
+        config: expect.anything(),
       });
       expect(mockSourceB.fetchSecret).not.toHaveBeenCalled();
       expect(mockUpsertSecret).toHaveBeenCalledTimes(1);
       expect(result.unavailableProviders).toEqual(["aws-secretsmanager"]);
+      expect(result.secrets).toBe(1);
+      expect(result.requestedSecrets).toBe(2);
+      expect(result.skippedSecrets).toBe(1);
       expect(result.errors).toBe(1);
       expect(result.failedNamespaces).toEqual(["default"]);
     });
@@ -231,6 +249,9 @@ describe("SecretSync", () => {
       expect(mockSourceA.fetchSecret).not.toHaveBeenCalled();
       expect(mockUpsertSecret).not.toHaveBeenCalled();
       expect(result.unknownProviders).toEqual(["unknown-provider"]);
+      expect(result.secrets).toBe(0);
+      expect(result.requestedSecrets).toBe(1);
+      expect(result.skippedSecrets).toBe(1);
       expect(result.errors).toBe(1);
       expect(result.failedNamespaces).toEqual(["default"]);
     });
@@ -354,7 +375,7 @@ describe("SecretSync", () => {
       const sync = new SecretSync(
         mockK8sClient as unknown as KubernetesClient,
         [mockSourceA],
-        { DELETE_ORPHANED_SECRETS: "true" } as unknown as Config,
+        withSnapshot({ DELETE_ORPHANED_SECRETS: "true" }),
       );
       await sync.runSync();
 
@@ -368,7 +389,7 @@ describe("SecretSync", () => {
       const sync = new SecretSync(
         mockK8sClient as unknown as KubernetesClient,
         [mockSourceA],
-        { DELETE_ORPHANED_SECRETS: "1" } as unknown as Config,
+        withSnapshot({ DELETE_ORPHANED_SECRETS: "1" }),
       );
       await sync.runSync();
 
@@ -571,9 +592,11 @@ describe("SecretSync", () => {
       expect(mockUpsertSecret).toHaveBeenCalledTimes(2);
       expect(mockSourceA.beginCycle).toHaveBeenCalledWith(["shared"], {
         signal: expect.anything(),
+        config: expect.anything(),
       });
       expect(mockSourceB.beginCycle).toHaveBeenCalledWith(["shared"], {
         signal: expect.anything(),
+        config: expect.anything(),
       });
     });
 
@@ -672,9 +695,11 @@ describe("SecretSync", () => {
       expect(mockSourceA.fetchSecret).toHaveBeenCalledTimes(1);
       expect(mockSourceA.fetchSecret).toHaveBeenCalledWith("safe-secret", {
         signal: expect.anything(),
+        config: expect.anything(),
       });
       expect(mockSourceA.beginCycle).toHaveBeenCalledWith(["safe-secret"], {
         signal: expect.anything(),
+        config: expect.anything(),
       });
       expect(mockUpsertSecret).toHaveBeenCalledTimes(1);
     });
@@ -810,11 +835,11 @@ describe("SecretSync", () => {
       const sync = new SecretSync(
         mockK8sClient as unknown as KubernetesClient,
         [mockSourceA],
-        {
+        withSnapshot({
           DELETE_ORPHANED_SECRETS: true,
           ORPHAN_CLEANUP_DRY_RUN: true,
           ORPHAN_CLEANUP_MAX_DELETIONS: 50,
-        } as unknown as Config,
+        }),
       );
       await sync.runSync();
 
@@ -832,11 +857,11 @@ describe("SecretSync", () => {
       const sync = new SecretSync(
         mockK8sClient as unknown as KubernetesClient,
         [mockSourceA],
-        {
+        withSnapshot({
           DELETE_ORPHANED_SECRETS: true,
           ORPHAN_CLEANUP_DRY_RUN: false,
           ORPHAN_CLEANUP_MAX_DELETIONS: 1,
-        } as unknown as Config,
+        }),
       );
       const result = await sync.runSync();
 
@@ -856,11 +881,11 @@ describe("SecretSync", () => {
       const sync = new SecretSync(
         mockK8sClient as unknown as KubernetesClient,
         [mockSourceA],
-        {
+        withSnapshot({
           DELETE_ORPHANED_SECRETS: true,
           ORPHAN_CLEANUP_DRY_RUN: false,
           ORPHAN_CLEANUP_MAX_DELETIONS: 5,
-        } as unknown as Config,
+        }),
       );
       await sync.runSync();
 
@@ -1036,12 +1061,12 @@ describe("SecretSync", () => {
       const sync = new SecretSync(
         mockK8sClient as unknown as KubernetesClient,
         [mockSourceA],
-        {
+        withSnapshot({
           DELETE_ORPHANED_SECRETS: true,
           ORPHAN_CLEANUP_DRY_RUN: false,
           ORPHAN_CLEANUP_MAX_DELETIONS: 50,
           SYNC_WRITE_CONCURRENCY: 2,
-        } as unknown as Config,
+        }),
       );
       await sync.runSync();
 
@@ -1074,13 +1099,13 @@ describe("SecretSync", () => {
         const sync = new SecretSync(
           mockK8sClient as unknown as KubernetesClient,
           [mockSourceA],
-          {
+          withSnapshot({
             DELETE_ORPHANED_SECRETS: true,
             ORPHAN_CLEANUP_DRY_RUN: false,
             ORPHAN_CLEANUP_MAX_DELETIONS: 50,
             SYNC_WRITE_CONCURRENCY: 2,
             SYNC_CYCLE_TIMEOUT_SECONDS: 1,
-          } as unknown as Config,
+          }),
         );
         const promise = sync.runSync();
         await jest.advanceTimersByTimeAsync(1_000);
@@ -1118,9 +1143,11 @@ describe("SecretSync", () => {
       );
       expect(mockSourceA.beginCycle.mock.calls[0][1]).toEqual({
         signal: expect.any(AbortSignal),
+        config: expect.anything(),
       });
       expect(mockSourceA.fetchSecret.mock.calls[0][1]).toEqual({
         signal: expect.any(AbortSignal),
+        config: expect.anything(),
       });
       expect(mockUpsertSecret.mock.calls[0][4]).toBeInstanceOf(AbortSignal);
     });
@@ -1162,6 +1189,100 @@ describe("SecretSync", () => {
         expect(mockUpsertSecret).not.toHaveBeenCalled();
         expect(mockSourceA.endCycle).toHaveBeenCalledTimes(1);
       } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it("uses one config snapshot per cycle despite a mid-cycle reload", async () => {
+      const config = createMockConfig() as Config;
+      // A reload lands while namespaces are being listed: tighten the cap and
+      // enable orphan deletion on the live config.
+      mockGetNamespaceSyncRequests.mockImplementation(async () => {
+        const mutable = config as unknown as {
+          SYNC_MAX_SECRETS_PER_ANNOTATION: number;
+          DELETE_ORPHANED_SECRETS: boolean;
+        };
+        mutable.SYNC_MAX_SECRETS_PER_ANNOTATION = 1;
+        mutable.DELETE_ORPHANED_SECRETS = true;
+        return [
+          {
+            namespace: "default",
+            annotations: [
+              { provider: "alibaba-kms", secretNames: ["a", "b"] },
+            ],
+          },
+        ];
+      });
+      mockSourceA.fetchSecret.mockImplementation(
+        async (secretName: string) => ({
+          provider: "alibaba-kms",
+          secretName,
+          data: { key: "value" },
+        }),
+      );
+
+      const sync = new SecretSync(
+        mockK8sClient as unknown as KubernetesClient,
+        [mockSourceA],
+        config,
+      );
+      const result = await sync.runSync();
+
+      // The tightened cap (1) and enabled cleanup are not applied mid-cycle:
+      // both names are still scheduled and synced, and cleanup never runs.
+      expect(mockSourceA.fetchSecret).toHaveBeenCalledTimes(2);
+      expect(mockUpsertSecret).toHaveBeenCalledTimes(2);
+      expect(result.errors).toBe(0);
+      expect(result.secrets).toBe(2);
+      expect(result.succeededSecrets).toBe(2);
+      expect(config.snapshot).toHaveBeenCalledTimes(1);
+    });
+
+    it("counts a deadline during namespace listing exactly once", async () => {
+      jest.useFakeTimers();
+      const logs: string[] = [];
+      const logSpy = jest
+        .spyOn(console, "error")
+        .mockImplementation((...args: unknown[]) => {
+          logs.push(args.map(String).join(" "));
+        });
+      try {
+        mockGetNamespaceSyncRequests.mockImplementation(
+          (...args: unknown[]) => {
+            const signal = args[1] as AbortSignal | undefined;
+            return new Promise<NamespaceSyncRequest[]>((_resolve, reject) => {
+              if (signal?.aborted) {
+                reject(signal.reason);
+                return;
+              }
+              signal?.addEventListener("abort", () => reject(signal?.reason));
+            });
+          },
+        );
+
+        const sync = new SecretSync(
+          mockK8sClient as unknown as KubernetesClient,
+          [mockSourceA],
+          createMockConfig(false, {
+            SYNC_CYCLE_TIMEOUT_SECONDS: 1,
+          }) as Config,
+        );
+        const promise = sync.runSync();
+        await jest.advanceTimersByTimeAsync(1_000);
+        const result = await promise;
+
+        expect(result.deadlineExceeded).toBe(true);
+        expect(result.errors).toBe(1);
+        // The deadline is logged once and never as a phase failure.
+        const deadlineLogs = logs.filter((line) =>
+          line.includes("deadline of 1s exceeded"),
+        );
+        expect(deadlineLogs).toHaveLength(1);
+        expect(
+          logs.some((line) => line.includes("failed during list namespaces")),
+        ).toBe(false);
+      } finally {
+        logSpy.mockRestore();
         jest.useRealTimers();
       }
     });
@@ -1359,7 +1480,9 @@ describe("SecretSync", () => {
       );
       const result = await sync.runSync();
 
-      expect(result.secrets).toBe(2);
+      expect(result.secrets).toBe(0);
+      expect(result.requestedSecrets).toBe(2);
+      expect(result.skippedSecrets).toBe(2);
       expect(result.succeededSecrets).toBe(0);
       expect(result.errors).toBe(1);
       expect(result.failedNamespaces).toEqual(["default"]);
@@ -1488,6 +1611,11 @@ describe("SecretSync", () => {
         const root = spans.find((entry) => entry.name === "sync-run")!.span;
         expect(root.setAttribute).toHaveBeenCalledWith("sync.namespaces", 1);
         expect(root.setAttribute).toHaveBeenCalledWith("sync.secrets", 1);
+        expect(root.setAttribute).toHaveBeenCalledWith(
+          "sync.requested_secrets",
+          1,
+        );
+        expect(root.setAttribute).toHaveBeenCalledWith("sync.skipped_secrets", 0);
         expect(root.setAttribute).toHaveBeenCalledWith(
           "sync.succeeded_secrets",
           1,

@@ -109,6 +109,17 @@ export class Config implements ConfigOTelInterface {
     this.VERSION = version;
   }
 
+  /**
+   * Immutable shallow copy of the effective config for one sync cycle. A
+   * reload mutates the live instance in place, so a running cycle reads this
+   * frozen snapshot instead and never sees a mixed old/new field set.
+   */
+  public snapshot(): Config {
+    return Object.freeze(
+      Object.assign(Object.create(Config.prototype), this),
+    ) as Config;
+  }
+
   public async reload(): Promise<void> {
     const content = await fse.readJson(this.CONFIG_FILE);
     const setIfSet = (field: string, displayLog = true) => {

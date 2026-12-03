@@ -550,4 +550,39 @@ describe("Config", () => {
       expect(logs.some((line) => line.includes("user:secret"))).toBe(false);
     });
   });
+
+  describe("snapshot", () => {
+    it("returns an independent frozen copy of the effective config", async () => {
+      mockReadJson.mockResolvedValue({
+        RESTIC_REPOSITORY: "s3:https://example.com/repo",
+        RESTIC_PASSWORD: "original",
+        SYNC_FETCH_CONCURRENCY: 4,
+      });
+
+      const config = new Config();
+      await config.reload();
+      const snap = config.snapshot();
+
+      // A reload mutates the live instance in place...
+      mockReadJson.mockResolvedValue({
+        RESTIC_REPOSITORY: "s3:https://example.com/other",
+        RESTIC_PASSWORD: "changed",
+        SYNC_FETCH_CONCURRENCY: 8,
+      });
+      await config.reload();
+
+      // ...but the snapshot keeps the values it was taken with.
+      expect(snap.RESTIC_REPOSITORY).toBe("s3:https://example.com/repo");
+      expect(snap.RESTIC_PASSWORD).toBe("original");
+      expect(snap.SYNC_FETCH_CONCURRENCY).toBe(4);
+      expect(config.RESTIC_PASSWORD).toBe("changed");
+
+      expect(Object.isFrozen(snap)).toBe(true);
+      expect(snap).toBeInstanceOf(Config);
+      expect(() => {
+        (snap as unknown as { RESTIC_PASSWORD: string }).RESTIC_PASSWORD =
+          "mutated";
+      }).toThrow();
+    });
+  });
 });

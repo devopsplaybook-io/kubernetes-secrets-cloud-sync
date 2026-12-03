@@ -110,12 +110,22 @@ function classifyExitFailure(exitCode: number, stderr: string): boolean {
 export class ResticSource extends BaseSecretSource {
   readonly providerName = "restic";
   private readonly config: Config;
+  private cycleConfig?: Config;
   private snapshotId?: string;
   private cycleError?: Error;
 
   constructor(config: Config) {
     super();
     this.config = config;
+  }
+
+  /**
+   * Effective config for the in-flight cycle. A reload mutates the live config
+   * in place, so once beginCycle captures the cycle snapshot every dump uses
+   * that same repository/password/path instead of a mid-cycle mix.
+   */
+  private activeConfig(): Config {
+    return this.cycleConfig ?? this.config;
   }
 
   async init(): Promise<void> {
@@ -145,6 +155,7 @@ export class ResticSource extends BaseSecretSource {
     secretNames: string[],
     options?: SecretFetchOptions,
   ): Promise<void> {
+    this.cycleConfig = options?.config ?? this.config;
     this.snapshotId = undefined;
     this.cycleError = undefined;
     options?.signal?.throwIfAborted();
@@ -222,13 +233,17 @@ export class ResticSource extends BaseSecretSource {
   endCycle(): void {
     this.snapshotId = undefined;
     this.cycleError = undefined;
+    this.cycleConfig = undefined;
   }
 
   async fetchSecret(
     secretName: string,
     options?: SecretFetchOptions,
   ): Promise<SecretFetchResult> {
-    if (!this.isAvailable()) {
+    if (options?.config) {
+      this.cycleConfig = options.config;
+    }
+    if (!this.isAvailable(this.activeConfig())) {
       throw new Error("Restic source not configured");
     }
     options?.signal?.throwIfAborted();
@@ -237,7 +252,7 @@ export class ResticSource extends BaseSecretSource {
     }
 
     this.validateRelativePath(secretName, "restic secret name");
-    const subPath = this.normalizePath(this.config.RESTIC_PATH);
+    const subPath = this.normalizePath(this.activeConfig().RESTIC_PATH);
     if (subPath) {
       this.validateRelativePath(subPath, "RESTIC_PATH");
     }
@@ -279,8 +294,8 @@ export class ResticSource extends BaseSecretSource {
     return this.buildResult(secretName, raw);
   }
 
-  isAvailable(): boolean {
-    return !!(this.config.RESTIC_REPOSITORY && this.config.RESTIC_PASSWORD);
+  isAvailable(config: Config = this.config): boolean {
+    return !!(config.RESTIC_REPOSITORY && config.RESTIC_PASSWORD);
   }
 
   private normalizePath(value: string | undefined): string {
@@ -334,7 +349,7 @@ export class ResticSource extends BaseSecretSource {
   }
 
   private getTimeoutMs(): number {
-    const seconds = Number(this.config.RESTIC_TIMEOUT_SECONDS);
+    const seconds = Number(this.activeConfig().RESTIC_TIMEOUT_SECONDS);
     if (!Number.isFinite(seconds) || seconds <= 0) {
       return DEFAULT_TIMEOUT_SECONDS * 1000;
     }
@@ -342,7 +357,7 @@ export class ResticSource extends BaseSecretSource {
   }
 
   private getRetries(): number {
-    const retries = Number(this.config.RESTIC_RETRIES);
+    const retries = Number(this.activeConfig().RESTIC_RETRIES);
     if (!Number.isFinite(retries) || retries < 0) {
       return DEFAULT_RETRIES;
     }
@@ -350,7 +365,7 @@ export class ResticSource extends BaseSecretSource {
   }
 
   private getMaxSnapshotAgeSeconds(): number {
-    const seconds = Number(this.config.RESTIC_MAX_SNAPSHOT_AGE_SECONDS);
+    const seconds = Number(this.activeConfig().RESTIC_MAX_SNAPSHOT_AGE_SECONDS);
     if (!Number.isFinite(seconds) || seconds < 0) {
       return DEFAULT_MAX_SNAPSHOT_AGE_SECONDS;
     }
@@ -358,7 +373,7 @@ export class ResticSource extends BaseSecretSource {
   }
 
   private getMaxOutputBytes(): number {
-    const bytes = Number(this.config.RESTIC_MAX_OUTPUT_BYTES);
+    const bytes = Number(this.activeConfig().RESTIC_MAX_OUTPUT_BYTES);
     if (!Number.isFinite(bytes) || bytes <= 0) {
       return DEFAULT_MAX_OUTPUT_BYTES;
     }
@@ -367,18 +382,19 @@ export class ResticSource extends BaseSecretSource {
 
   /** `snapshots` arguments, including the optional host/tag/path filters. */
   private buildSnapshotArgs(): string[] {
+    const config = this.activeConfig();
     const args = ["snapshots", "--json"];
-    const host = String(this.config.RESTIC_HOST ?? "").trim();
+    const host = String(config.RESTIC_HOST ?? "").trim();
     if (host) {
       args.push(`--host=${host}`);
     }
-    const tag = String(this.config.RESTIC_TAG ?? "").trim();
+    const tag = String(config.RESTIC_TAG ?? "").trim();
     if (tag) {
       args.push(`--tag=${tag}`);
     }
     // RESTIC_SNAPSHOT_PATH filters the snapshots; RESTIC_PATH is the
     // in-snapshot folder used by `dump`, so the two must stay separate.
-    const snapshotPath = String(this.config.RESTIC_SNAPSHOT_PATH ?? "").trim();
+    const snapshotPath = String(config.RESTIC_SNAPSHOT_PATH ?? "").trim();
     if (snapshotPath) {
       args.push(`--path=${snapshotPath}`);
     }
@@ -387,10 +403,11 @@ export class ResticSource extends BaseSecretSource {
 
   /** Strip repository credentials from arbitrary restic output. */
   private sanitizeOutput(text: string): string {
+    const config = this.activeConfig();
     return sanitizeResticOutput(text, {
-      repository: this.config.RESTIC_REPOSITORY,
-      password: this.config.RESTIC_PASSWORD,
-      options: this.config.RESTIC_OPTIONS,
+      repository: config.RESTIC_REPOSITORY,
+      password: config.RESTIC_PASSWORD,
+      options: config.RESTIC_OPTIONS,
     });
   }
 
@@ -402,6 +419,26 @@ export class ResticSource extends BaseSecretSource {
     return signal?.reason instanceof Error
       ? signal.reason
       : new Error("Sync cycle aborted");
+  }
+
+  /** Abortable, unref'd backoff so a cycle deadline interrupts a retry delay. */
+  private sleep(ms: number, signal?: AbortSignal): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(this.abortError(signal));
+        return;
+      }
+      const onAbort = () => {
+        clearTimeout(timer);
+        reject(this.abortError(signal));
+      };
+      const timer = setTimeout(() => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve();
+      }, ms);
+      timer.unref?.();
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
   }
 
   /** Only failures that a retry can plausibly fix are retried. */
@@ -463,7 +500,7 @@ export class ResticSource extends BaseSecretSource {
         logger.warn(
           `restic ${args[0]} failed (attempt ${attempt + 1}/${retries + 1}), retrying in ${delay}ms: ${this.sanitizeError(error)}`,
         );
-        await new Promise((resolve) => setTimeout(resolve, delay));
+        await this.sleep(delay, signal);
       }
     }
 
@@ -475,15 +512,16 @@ export class ResticSource extends BaseSecretSource {
     signal?: AbortSignal,
   ): Promise<string> {
     return new Promise((resolve, reject) => {
+      const config = this.activeConfig();
       const timeoutMs = this.getTimeoutMs();
       const maxOutputBytes = this.getMaxOutputBytes();
       const env: NodeJS.ProcessEnv = {
         ...process.env,
-        RESTIC_REPOSITORY: this.config.RESTIC_REPOSITORY,
-        RESTIC_PASSWORD: this.config.RESTIC_PASSWORD,
+        RESTIC_REPOSITORY: config.RESTIC_REPOSITORY,
+        RESTIC_PASSWORD: config.RESTIC_PASSWORD,
       };
 
-      const extraArgs = this.parseExtraOptions(this.config.RESTIC_OPTIONS);
+      const extraArgs = this.parseExtraOptions(config.RESTIC_OPTIONS);
       const fullArgs = [...args, ...extraArgs];
 
       // detached: true puts restic in its own process group, so a timeout or

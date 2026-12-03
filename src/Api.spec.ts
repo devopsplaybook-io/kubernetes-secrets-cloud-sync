@@ -23,6 +23,8 @@ function syncResult(overrides: Partial<SyncRunResult> = {}): SyncRunResult {
   return {
     namespaces: 1,
     secrets: 2,
+    requestedSecrets: 2,
+    skippedSecrets: 0,
     succeededSecrets: 2,
     errors: 0,
     failedNamespaces: [],

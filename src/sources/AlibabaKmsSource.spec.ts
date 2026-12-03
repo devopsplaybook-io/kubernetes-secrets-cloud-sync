@@ -263,6 +263,29 @@ describe("AlibabaKmsSource", () => {
     expect(mockSleep).toHaveBeenCalledTimes(2);
   });
 
+  it("sleep unrefs its timer and rejects when the signal aborts", async () => {
+    // A fresh instance bypasses the instance-level sleep spy from beforeEach.
+    const real = new AlibabaKmsSource(config);
+    const unref = jest.fn();
+    const setTimeoutSpy = jest
+      .spyOn(global, "setTimeout")
+      .mockImplementation((() => ({ unref })) as unknown as typeof setTimeout);
+    try {
+      const controller = new AbortController();
+      const sleep = (
+        real as unknown as {
+          sleep(ms: number, signal?: AbortSignal): Promise<void>;
+        }
+      ).sleep(1_000, controller.signal);
+      const expectation = expect(sleep).rejects.toThrow("aborted");
+      controller.abort(new Error("aborted"));
+      await expectation;
+      expect(unref).toHaveBeenCalledTimes(1);
+    } finally {
+      setTimeoutSpy.mockRestore();
+    }
+  });
+
   it("is available only when fully configured", () => {
     expect(source.isAvailable()).toBe(true);
     config.ALIBABA_KMS_ACCESS_KEY_SECRET = "";

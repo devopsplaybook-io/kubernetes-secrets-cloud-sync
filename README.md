@@ -509,6 +509,13 @@ Applied on the next cycle without a restart:
 - `API_SYNC_MIN_INTERVAL_SECONDS` (read per request, so the new cooldown
   applies to the next `POST /api/sync`).
 
+A sync cycle takes an immutable snapshot of the effective configuration when it
+starts and uses only that snapshot until it finishes. A reload that lands
+mid-cycle therefore cannot change repositories, credentials, limits or
+concurrency under a running recipe: the changes become visible, consistently
+and all at once, on the next cycle. A manual `POST /api/sync` is a cycle too and
+snapshots the configuration when it begins.
+
 Restart-only settings (`JOB_MODE`, `ANNOTATION_PREFIX`, `SECRET_NAME_PREFIX`,
 `API_HOST`, `API_PORT`, `API_AUTH_TOKEN`, `K8S_REQUEST_TIMEOUT_MS`,
 `K8S_RETRY_MAX_ATTEMPTS`, cloud regions, credentials and HTTP timeouts,
@@ -535,11 +542,11 @@ following is true, and `0` otherwise:
 - `errors > SYNC_ALLOWED_PARTIAL_FAILURES` (default `0`, i.e. any error fails
   the job); unavailable/unknown providers, aborted orphan cleanup above the
   deletion threshold, and per-secret failures all count as errors;
-- secrets were requested but none could be fetched (`secrets > 0 &&
+- secrets were requested but none could be fetched (`requestedSecrets > 0 &&
   succeededSecrets === 0`).
 
-A one-line summary (namespaces, secrets, succeeded, errors, failed namespace
-count and duration) is logged before exiting. Raise
+A one-line summary (namespaces, scheduled secrets, succeeded, errors, failed
+namespace count and duration) is logged before exiting. Raise
 `SYNC_ALLOWED_PARTIAL_FAILURES` only when a small, known number of permanent
 failures should not fail the whole job.
 
@@ -674,7 +681,7 @@ a hot reload, or a failed configuration reload). It also reports the last sync:
 {
   "status": "ok",
   "service": "kubernetes-secrets-cloud-sync",
-  "version": "0.15.0",
+  "version": "0.18.0",
   "mode": "deployment",
   "running": true,
   "uptimeSeconds": 12,
@@ -689,6 +696,8 @@ a hot reload, or a failed configuration reload). It also reports the last sync:
     "lastResult": {
       "namespaces": 2,
       "secrets": 5,
+      "requestedSecrets": 5,
+      "skippedSecrets": 0,
       "succeededSecrets": 5,
       "errors": 0,
       "failedNamespaces": [],
@@ -698,6 +707,12 @@ a hot reload, or a failed configuration reload). It also reports the last sync:
   }
 }
 ```
+
+`sync.lastResult.secrets` counts the unique `(provider, secret)` pairs
+*scheduled* for fetch this cycle and is the denominator of `succeededSecrets`.
+`requestedSecrets` counts every pair referenced by annotations, and
+`skippedSecrets` the requested pairs that were never scheduled (unknown or
+unavailable provider, over-limit annotation, or a name collision).
 
 `sync.lastOutcome` is `success` for a clean run, `partial` when some operations
 failed but data was synced, and `failure` when the namespace listing failed or

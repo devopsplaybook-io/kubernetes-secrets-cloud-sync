@@ -194,6 +194,8 @@ function syncResult(overrides: Partial<SyncRunResult> = {}): SyncRunResult {
   return {
     namespaces: 0,
     secrets: 0,
+    requestedSecrets: 0,
+    skippedSecrets: 0,
     succeededSecrets: 0,
     errors: 0,
     failedNamespaces: [],
@@ -256,9 +258,12 @@ describe("jobExitCode", () => {
   });
 
   it("fails when nothing requested could be fetched", () => {
-    expect(jobExitCode(syncResult({ secrets: 2, succeededSecrets: 0 }), 0)).toBe(
-      1,
-    );
+    expect(
+      jobExitCode(
+        syncResult({ requestedSecrets: 2, secrets: 2, succeededSecrets: 0 }),
+        0,
+      ),
+    ).toBe(1);
   });
 
   it("passes a clean run", () => {
@@ -466,7 +471,12 @@ describe("App main", () => {
 
     it("exits 0 on a clean run and flushes telemetry first", async () => {
       secretSyncInstance.runSync.mockResolvedValue(
-        syncResult({ namespaces: 1, secrets: 2, succeededSecrets: 2 }),
+        syncResult({
+          namespaces: 1,
+          secrets: 2,
+          requestedSecrets: 2,
+          succeededSecrets: 2,
+        }),
       );
       const { spy, codes } = mockExit();
 
@@ -487,7 +497,7 @@ describe("App main", () => {
         expect.stringContaining("Job sync summary"),
       );
       expect(appLogger.info).toHaveBeenCalledWith(
-        expect.stringContaining("2/2 secret(s)"),
+        expect.stringContaining("2/2 scheduled secret(s)"),
       );
       expect(mockWatchFile).not.toHaveBeenCalled();
       expect(mockSchedule).not.toHaveBeenCalled();
@@ -532,7 +542,7 @@ describe("App main", () => {
 
     it("exits 1 when no requested secret was fetched", async () => {
       secretSyncInstance.runSync.mockResolvedValue(
-        syncResult({ secrets: 2, succeededSecrets: 0 }),
+        syncResult({ requestedSecrets: 2, secrets: 2, succeededSecrets: 0 }),
       );
       const { codes } = mockExit();
 

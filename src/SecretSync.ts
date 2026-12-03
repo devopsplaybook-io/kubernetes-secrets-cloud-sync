@@ -78,16 +78,22 @@ export class SecretSync {
   async runSync(): Promise<SyncRunResult> {
     const startedAt = Date.now();
     const rootSpan = OTelStartSpan("sync-run");
-    return OTelWithSpan(rootSpan, () => this.runCycle(startedAt, rootSpan));
+    // One frozen config view for the whole cycle: a reload landing mid-cycle
+    // cannot change the repository/credentials/limits the run is using.
+    const cycleConfig = this.config.snapshot();
+    return OTelWithSpan(rootSpan, () =>
+      this.runCycle(startedAt, rootSpan, cycleConfig),
+    );
   }
 
   private async runCycle(
     startedAt: number,
     rootSpan: Span | undefined,
+    config: Config,
   ): Promise<SyncRunResult> {
     logger.info("Starting sync cycle");
 
-    const cycleTimeoutSeconds = this.getCycleTimeoutSeconds();
+    const cycleTimeoutSeconds = this.getCycleTimeoutSeconds(config);
     const controller = new AbortController();
     const signal = controller.signal;
     let deadlineExceeded = false;
@@ -194,7 +200,7 @@ export class SecretSync {
             );
             continue;
           }
-          if (!source.isAvailable()) {
+          if (!source.isAvailable(config)) {
             unavailableProviders.add(annotation.provider);
             failedNamespaces.add(request.namespace);
             errors++;
@@ -204,7 +210,7 @@ export class SecretSync {
             continue;
           }
 
-          const maxSecretNames = this.getMaxSecretNamesPerAnnotation();
+          const maxSecretNames = this.getMaxSecretNamesPerAnnotation(config);
           if (annotation.secretNames.length > maxSecretNames) {
             failedNamespaces.add(request.namespace);
             errors++;
@@ -280,7 +286,7 @@ export class SecretSync {
           );
           try {
             await OTelWithSpan(beginSpan, () =>
-              beginCycle([...providerNames], { signal }),
+              beginCycle([...providerNames], { signal, config }),
             );
             OTelEndSpan(beginSpan);
           } catch (error) {
@@ -306,7 +312,7 @@ export class SecretSync {
         phase = "fetch secrets";
         await mapWithConcurrency(
           [...fetchRequests.entries()],
-          this.getConcurrency(this.config.SYNC_FETCH_CONCURRENCY),
+          this.getConcurrency(config.SYNC_FETCH_CONCURRENCY),
           async ([fetchKey, request]) => {
             const source = request.source;
             const fetchSpan = OTelStartSpan(
@@ -319,7 +325,7 @@ export class SecretSync {
             );
             try {
               const result = await OTelWithSpan(fetchSpan, () =>
-                source.fetchSecret(request.secretName, { signal }),
+                source.fetchSecret(request.secretName, { signal, config }),
               );
               fetchOutcomes.set(fetchKey, { ok: true, result });
               fetchSpan?.setAttribute("source.fetch.success", true);
@@ -384,7 +390,7 @@ export class SecretSync {
         }
         await mapWithConcurrency(
           [...upsertTargets.values()],
-          this.getConcurrency(this.config.SYNC_WRITE_CONCURRENCY),
+          this.getConcurrency(config.SYNC_WRITE_CONCURRENCY),
           async (target) => {
             const outcome = fetchOutcomes.get(target.fetchKey);
             if (!outcome || !outcome.ok) {
@@ -443,21 +449,25 @@ export class SecretSync {
         }
       }
     } catch (error) {
-      errors++;
-      logger.error(
-        `Sync cycle failed during ${phase}: ${toError(error).message}`,
-        toError(error),
-      );
+      // A deadline abort during a phase is reported once by the post-phase
+      // block below; do not count or log it a second time here.
+      if (!(deadlineExceeded && signal.aborted)) {
+        errors++;
+        logger.error(
+          `Sync cycle failed during ${phase}: ${toError(error).message}`,
+          toError(error),
+        );
+      }
     }
 
     const deleteOrphans = this.isTruthy(
-      this.config.DELETE_ORPHANED_SECRETS as string | boolean,
+      config.DELETE_ORPHANED_SECRETS as string | boolean,
     );
     const dryRun = this.isTruthy(
-      this.config.ORPHAN_CLEANUP_DRY_RUN as string | boolean,
+      config.ORPHAN_CLEANUP_DRY_RUN as string | boolean,
     );
     const maxDeletions = this.parseMaxDeletions(
-      this.config.ORPHAN_CLEANUP_MAX_DELETIONS,
+      config.ORPHAN_CLEANUP_MAX_DELETIONS,
     );
 
     let orphansDeleted = 0;
@@ -478,6 +488,7 @@ export class SecretSync {
             expected,
             dryRun,
             maxDeletions,
+            config,
             rootSpan,
             signal,
           );
@@ -507,9 +518,12 @@ export class SecretSync {
         : "enabled"
       : "disabled";
     const durationMs = Date.now() - startedAt;
+    const requestedSecrets = requestedSecretKeys.size;
     const result: SyncRunResult = {
       namespaces: namespacesSynced,
-      secrets: requestedSecretKeys.size,
+      secrets: uniqueFetches,
+      requestedSecrets,
+      skippedSecrets: Math.max(0, requestedSecrets - uniqueFetches),
       succeededSecrets,
       errors,
       failedNamespaces: [...failedNamespaces].sort(),
@@ -524,6 +538,11 @@ export class SecretSync {
     if (rootSpan) {
       rootSpan.setAttribute("sync.namespaces", result.namespaces);
       rootSpan.setAttribute("sync.secrets", result.secrets);
+      rootSpan.setAttribute(
+        "sync.requested_secrets",
+        result.requestedSecrets,
+      );
+      rootSpan.setAttribute("sync.skipped_secrets", result.skippedSecrets);
       rootSpan.setAttribute("sync.succeeded_secrets", result.succeededSecrets);
       rootSpan.setAttribute("sync.errors", result.errors);
       rootSpan.setAttribute(
@@ -564,7 +583,7 @@ export class SecretSync {
       ? ", orphan cleanup aborted (threshold exceeded)"
       : "";
     logger.info(
-      `Sync cycle complete (instance ${this.k8sClient.instanceId ?? "unknown"}, orphan cleanup ${cleanupMode}): ${namespacesSynced} namespace(s), ${uniqueFetches} unique fetch(es) (${duplicatesAvoided} duplicate(s) avoided), ${created} created, ${updated} updated, ${unchanged} unchanged, ${orphansDeleted} orphan(s) deleted, ${failedNamespaces.size} failed namespace(s), ${errors} error(s)${providerNote}${cleanupNote}${deadlineNote}, ${durationMs} ms`,
+      `Sync cycle complete (instance ${this.k8sClient.instanceId ?? "unknown"}, orphan cleanup ${cleanupMode}): ${namespacesSynced} namespace(s), ${succeededSecrets}/${result.secrets} scheduled secret(s) synced, ${result.skippedSecrets} skipped of ${result.requestedSecrets} requested, ${uniqueFetches} unique fetch(es) (${duplicatesAvoided} duplicate(s) avoided), ${created} created, ${updated} updated, ${unchanged} unchanged, ${orphansDeleted} orphan(s) deleted, ${failedNamespaces.size} failed namespace(s), ${errors} error(s)${providerNote}${cleanupNote}${deadlineNote}, ${durationMs} ms`,
     );
 
     return result;
@@ -574,8 +593,8 @@ export class SecretSync {
     return value === true || value === "true" || value === "1";
   }
 
-  private getCycleTimeoutSeconds(): number {
-    const parsed = Number(this.config.SYNC_CYCLE_TIMEOUT_SECONDS);
+  private getCycleTimeoutSeconds(config: Config): number {
+    const parsed = Number(config.SYNC_CYCLE_TIMEOUT_SECONDS);
     if (!Number.isFinite(parsed) || parsed < 1) {
       return DEFAULT_CYCLE_TIMEOUT_SECONDS;
     }
@@ -616,8 +635,8 @@ export class SecretSync {
     return Math.floor(parsed);
   }
 
-  private getMaxSecretNamesPerAnnotation(): number {
-    const parsed = Number(this.config.SYNC_MAX_SECRETS_PER_ANNOTATION);
+  private getMaxSecretNamesPerAnnotation(config: Config): number {
+    const parsed = Number(config.SYNC_MAX_SECRETS_PER_ANNOTATION);
     if (!Number.isFinite(parsed) || parsed < 1) {
       return DEFAULT_MAX_SECRET_NAMES_PER_ANNOTATION;
     }
@@ -645,6 +664,7 @@ export class SecretSync {
     expected: Set<string>,
     dryRun: boolean,
     maxDeletions: number,
+    config: Config,
     parentSpan?: Span,
     signal?: AbortSignal,
   ): Promise<{ deleted: number; errors: number; aborted: boolean }> {
@@ -698,7 +718,7 @@ export class SecretSync {
     let aborted = false;
     await mapWithConcurrency(
       orphans,
-      this.getConcurrency(this.config.SYNC_WRITE_CONCURRENCY),
+      this.getConcurrency(config.SYNC_WRITE_CONCURRENCY),
       async ({ namespace, name }) => {
         if (signal?.aborted) {
           aborted = true;

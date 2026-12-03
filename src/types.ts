@@ -35,8 +35,12 @@ export interface NamespaceSyncRequest {
 export interface SyncRunResult {
   /** Annotated namespaces found (0 when listing failed) */
   namespaces: number;
-  /** Unique (provider, secret) pairs requested by annotations */
+  /** Unique (provider, secret) pairs scheduled for fetch this cycle (denominator of succeededSecrets) */
   secrets: number;
+  /** Unique (provider, secret) pairs referenced by annotations, scheduled or not */
+  requestedSecrets: number;
+  /** Requested pairs never scheduled (unknown/unavailable provider, over-limit annotation, or name collision) */
+  skippedSecrets: number;
   /** Unique (provider, secret) pairs fetched successfully */
   succeededSecrets: number;
   /** Failed list/fetch/write/cleanup operations */
