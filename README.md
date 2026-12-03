@@ -203,8 +203,12 @@ namespace still syncs.
 Every Secret created by the controller is labeled
 `app.kubernetes.io/managed-by=kubernetes-secrets-cloud-sync` (plus an instance
 label, see [Orphan cleanup](#orphan-cleanup)). Before writing, the controller
-reads the existing Secret: a Secret that is not managed by the controller is
-**never overwritten** and that secret fails to sync with an error in the logs.
+takes one paginated, metadata-only list of the Secrets this instance manages and
+uses it to seed the ownership/change check, so an already-managed Secret is not
+re-read individually. A Secret that is not managed by the controller (and names
+it has not seen before) is **never overwritten**: unknown, foreign and legacy
+names are still read individually, and a Secret that is not managed by the
+controller fails to sync with an error in the logs.
 
 To hand an existing Secret over to the controller, add the adoption annotation:
 

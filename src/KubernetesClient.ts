@@ -25,6 +25,18 @@ const RETRY_BASE_DELAY_MS = 200;
 const RETRY_MAX_DELAY_MS = 5_000;
 const RETRY_AFTER_MAX_MS = 30_000;
 
+/** Page size for the cluster-wide LIST calls (the server may return fewer). */
+const LIST_PAGE_LIMIT = 500;
+
+/**
+ * Negotiates a metadata-only LIST so a cluster-wide listing does not download
+ * every Secret payload. The generated client deserializes the returned
+ * `PartialObjectMetadataList` permissively into `V1SecretList`, populating only
+ * `metadata`.
+ */
+export const PARTIAL_METADATA_ACCEPT =
+  "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1";
+
 const RETRYABLE_NETWORK_CODES = new Set([
   "ECONNRESET",
   "ETIMEDOUT",
@@ -50,10 +62,20 @@ export interface ManagedSecret {
   namespace: string;
   name: string;
   sourceName?: string;
+  labels?: Record<string, string>;
+  dataHash?: string;
+  resourceVersion?: string;
 }
 
 /** Outcome of an upsert: whether the API was written to. */
 export type UpsertResult = "created" | "updated" | "unchanged";
+
+/**
+ * How the data field of an existing Secret is evaluated:
+ * `compare` compares the live payload, `equal` skips it (already known equal
+ * from the metadata list), `patch` always writes it.
+ */
+type DataMode = "compare" | "equal" | "patch";
 
 /** Outcome of the ownership check before overwriting an existing Secret. */
 type Ownership = "owned" | "adopted";
@@ -146,18 +168,20 @@ export class KubernetesClient {
   ): Promise<NamespaceSyncRequest[]> {
     const span = OTelStartSpan("k8s-list-namespaces", undefined, parentSpan);
     try {
-      const nsList = await OTelWithSpan(span, () =>
-        this.withRetry<k8s.V1NamespaceList>(
+      const namespaces = await OTelWithSpan(span, () =>
+        this.listAllPages<k8s.V1Namespace>(
           "list namespaces",
           signal,
-          this.maxRetryAttempts,
-          (requestSignal) =>
-            this.k8sApi.listNamespace({}, this.buildRequestOptions(requestSignal)),
+          (requestSignal, continueToken) =>
+            this.k8sApi.listNamespace(
+              { limit: LIST_PAGE_LIMIT, _continue: continueToken },
+              this.buildRequestOptions(requestSignal),
+            ),
         ),
       );
       const requests: NamespaceSyncRequest[] = [];
 
-      for (const ns of nsList.items) {
+      for (const ns of namespaces) {
         const namespaceName = ns.metadata?.name;
         if (!namespaceName) {
           continue;
@@ -238,6 +262,7 @@ export class KubernetesClient {
     data: Record<string, string>,
     parentSpan?: Span,
     signal?: AbortSignal,
+    known?: ManagedSecret,
   ): Promise<UpsertResult> {
     const k8sSecretName = normalizeSecretName(
       secretName,
@@ -250,6 +275,47 @@ export class KubernetesClient {
     const encodedData: Record<string, string> = {};
     for (const [key, value] of Object.entries(data)) {
       encodedData[key] = Buffer.from(value).toString("base64");
+    }
+
+    // Seed ownership/change detection from the per-cycle metadata LIST: when
+    // this instance already manages the Secret and recorded a data hash, a
+    // per-Secret GET is unnecessary. The resourceVersion test still guards the
+    // write, and a conflict re-reads the Secret before retrying. Unknown,
+    // foreign, adopted and legacy (no data-hash) names keep the GET-first flow.
+    if (
+      known &&
+      known.namespace === namespace &&
+      known.name === k8sSecretName &&
+      known.labels?.[MANAGED_BY_LABEL] === MANAGED_BY_VALUE &&
+      known.dataHash !== undefined
+    ) {
+      const dataMode: DataMode = known.dataHash === hash ? "equal" : "patch";
+      const synthetic: k8s.V1Secret = {
+        metadata: {
+          name: k8sSecretName,
+          namespace,
+          labels: known.labels,
+          annotations: {
+            ...(known.sourceName !== undefined
+              ? { [SOURCE_NAME_ANNOTATION]: known.sourceName }
+              : {}),
+            [DATA_HASH_ANNOTATION]: known.dataHash,
+          },
+          resourceVersion: known.resourceVersion,
+        },
+      };
+      return await this.updateExistingSecret(
+        namespace,
+        k8sSecretName,
+        secretName,
+        synthetic,
+        encodedData,
+        hash,
+        keyCount,
+        parentSpan,
+        signal,
+        dataMode,
+      );
     }
 
     const existing = await this.getSecret(
@@ -328,21 +394,26 @@ export class KubernetesClient {
     const span = OTelStartSpan("k8s-list-secrets", undefined, parentSpan);
     try {
       const labelSelector = `${MANAGED_BY_LABEL}=${MANAGED_BY_VALUE},${INSTANCE_LABEL}=${this.instanceId}`;
-      const result = await OTelWithSpan(span, () =>
-        this.withRetry<k8s.V1SecretList>(
+      const secrets = await OTelWithSpan(span, () =>
+        this.listAllPages<k8s.V1Secret>(
           "list secrets",
           signal,
-          this.maxRetryAttempts,
-          (requestSignal) =>
+          (requestSignal, continueToken) =>
             this.k8sApi.listSecretForAllNamespaces(
-              { labelSelector },
-              this.buildRequestOptions(requestSignal),
+              {
+                labelSelector,
+                limit: LIST_PAGE_LIMIT,
+                _continue: continueToken,
+              },
+              this.buildRequestOptions(requestSignal, {
+                Accept: PARTIAL_METADATA_ACCEPT,
+              }),
             ),
         ),
       );
 
       const managed: ManagedSecret[] = [];
-      for (const secret of result.items ?? []) {
+      for (const secret of secrets) {
         const ns = secret.metadata?.namespace;
         const name = secret.metadata?.name;
         if (ns && name) {
@@ -350,6 +421,9 @@ export class KubernetesClient {
             namespace: ns,
             name,
             sourceName: secret.metadata?.annotations?.[SOURCE_NAME_ANNOTATION],
+            labels: secret.metadata?.labels,
+            dataHash: secret.metadata?.annotations?.[DATA_HASH_ANNOTATION],
+            resourceVersion: secret.metadata?.resourceVersion,
           });
         }
       }
@@ -443,6 +517,7 @@ export class KubernetesClient {
     keyCount: number,
     parentSpan?: Span,
     signal?: AbortSignal,
+    dataMode: DataMode = "compare",
   ): Promise<UpsertResult> {
     const ownership = this.assertOwnership(
       namespace,
@@ -463,6 +538,7 @@ export class KubernetesClient {
         ownership === "adopted",
         parentSpan,
         signal,
+        dataMode,
       );
     } catch (error: unknown) {
       const statusCode = this.getErrorStatusCode(error);
@@ -536,6 +612,7 @@ export class KubernetesClient {
         retriedOwnership === "adopted",
         parentSpan,
         signal,
+        "compare",
       );
     }
   }
@@ -551,6 +628,7 @@ export class KubernetesClient {
     adopted: boolean,
     parentSpan?: Span,
     signal?: AbortSignal,
+    dataMode: DataMode = "compare",
   ): Promise<UpsertResult> {
     const ops = this.buildUpdateOps(
       existing,
@@ -558,6 +636,7 @@ export class KubernetesClient {
       encodedData,
       hash,
       adopted,
+      dataMode,
     );
     if (ops.length === 0) {
       return "unchanged";
@@ -581,6 +660,7 @@ export class KubernetesClient {
     encodedData: Record<string, string>,
     hash: string,
     adopted: boolean,
+    dataMode: DataMode = "compare",
   ): PatchOperation[] {
     // RFC 6902 JSON Patch: per-key `add` only touches the members this
     // controller owns, so foreign labels/annotations are preserved. The
@@ -650,7 +730,11 @@ export class KubernetesClient {
       }
     }
 
-    if (!secretDataEquals(existing.data, encodedData)) {
+    if (
+      dataMode === "patch" ||
+      (dataMode === "compare" &&
+        !secretDataEquals(existing.data, encodedData))
+    ) {
       ops.push({ op: "add", path: "/data", value: encodedData });
     }
 
@@ -798,6 +882,35 @@ export class KubernetesClient {
       OTelEndSpan(span, error);
       throw error;
     }
+  }
+
+  /**
+   * Fetch every page of a cluster-wide LIST using `limit` + `_continue`, so a
+   * large cluster is chunked instead of returned in one huge response. Each
+   * page keeps its own retry/timeout; an expired continue token (410) fails
+   * the whole listing.
+   */
+  private async listAllPages<T>(
+    operation: string,
+    signal: AbortSignal | undefined,
+    fetchPage: (
+      requestSignal: AbortSignal,
+      continueToken: string | undefined,
+    ) => Promise<{ items?: T[]; metadata?: { _continue?: string } }>,
+  ): Promise<T[]> {
+    const items: T[] = [];
+    let continueToken: string | undefined;
+    do {
+      const page = await this.withRetry(
+        operation,
+        signal,
+        this.maxRetryAttempts,
+        (requestSignal) => fetchPage(requestSignal, continueToken),
+      );
+      items.push(...(page.items ?? []));
+      continueToken = page.metadata?._continue || undefined;
+    } while (continueToken);
+    return items;
   }
 
   /**
@@ -992,8 +1105,9 @@ export class KubernetesClient {
 
   private buildRequestOptions(
     signal?: AbortSignal,
+    extraHeaders?: Record<string, string>,
   ): k8s.ConfigurationOptions<k8s.ObservableMiddleware> | undefined {
-    if (!signal) {
+    if (!signal && !extraHeaders) {
       return undefined;
     }
     // The client runs per-request middleware through its rxjs shim, which
@@ -1001,7 +1115,16 @@ export class KubernetesClient {
     // request fail with "callback(...).toPromise is not a function".
     const middleware: k8s.ObservableMiddleware = {
       pre: (context: k8s.RequestContext) => {
-        context.setSignal(signal);
+        // pre runs after the request factory set the default Accept header, so
+        // setting it here overrides it (e.g. partial metadata negotiation).
+        if (extraHeaders) {
+          for (const [key, value] of Object.entries(extraHeaders)) {
+            context.setHeaderParam(key, value);
+          }
+        }
+        if (signal) {
+          context.setSignal(signal);
+        }
         return new k8s.Observable(Promise.resolve(context));
       },
       post: (context: k8s.ResponseContext) =>

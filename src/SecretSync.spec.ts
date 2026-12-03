@@ -63,6 +63,8 @@ describe("SecretSync", () => {
     mockSourceA.isAvailable.mockReturnValue(true);
     mockSourceB.isAvailable.mockReturnValue(true);
     mockUpsertSecret.mockResolvedValue("updated");
+    // The write phase now seeds from a per-cycle managed-secret metadata list.
+    mockListManagedSecrets.mockResolvedValue([]);
   });
 
   describe("runSync", () => {
@@ -97,6 +99,7 @@ describe("SecretSync", () => {
         { key: "value1" },
         undefined,
         expect.anything(),
+        undefined,
       );
     });
 
@@ -151,6 +154,7 @@ describe("SecretSync", () => {
         { key: "val-a" },
         undefined,
         expect.anything(),
+        undefined,
       );
       expect(mockUpsertSecret).toHaveBeenCalledWith(
         "default",
@@ -158,6 +162,7 @@ describe("SecretSync", () => {
         { key: "val-b" },
         undefined,
         expect.anything(),
+        undefined,
       );
       expect(mockUpsertSecret).toHaveBeenCalledWith(
         "production",
@@ -165,6 +170,7 @@ describe("SecretSync", () => {
         { password: "p@ss" },
         undefined,
         expect.anything(),
+        undefined,
       );
     });
 
@@ -467,6 +473,7 @@ describe("SecretSync", () => {
         { key: "value" },
         undefined,
         expect.anything(),
+        undefined,
       );
     });
 
@@ -510,6 +517,7 @@ describe("SecretSync", () => {
         { key: "shared" },
         undefined,
         expect.anything(),
+        undefined,
       );
       expect(mockUpsertSecret).toHaveBeenCalledWith(
         "ns-b",
@@ -517,6 +525,7 @@ describe("SecretSync", () => {
         { key: "shared" },
         undefined,
         expect.anything(),
+        undefined,
       );
       expect(mockSourceA.beginCycle).toHaveBeenCalledTimes(1);
       expect(
@@ -895,6 +904,193 @@ describe("SecretSync", () => {
       await sync.runSync();
 
       expect(mockDeleteSecret).not.toHaveBeenCalled();
+    });
+
+    it("seeds upserts with managed metadata for listed targets only", async () => {
+      mockGetNamespaceSyncRequests.mockResolvedValue([
+        {
+          namespace: "default",
+          annotations: [
+            { provider: "alibaba-kms", secretNames: ["secret-a", "secret-b"] },
+          ],
+        },
+      ]);
+      mockSourceA.fetchSecret.mockImplementation(
+        async (secretName: string) => ({
+          provider: "alibaba-kms",
+          secretName,
+          data: { key: secretName },
+        }),
+      );
+      const known = {
+        namespace: "default",
+        name: "cloudsync-secret-a",
+        sourceName: "secret-a",
+        labels: {
+          "app.kubernetes.io/managed-by": "kubernetes-secrets-cloud-sync",
+        },
+        dataHash: "abcd",
+        resourceVersion: "7",
+      };
+      mockListManagedSecrets.mockResolvedValue([known]);
+
+      const sync = new SecretSync(
+        mockK8sClient as unknown as KubernetesClient,
+        [mockSourceA],
+        createMockConfig() as Config,
+      );
+      await sync.runSync();
+
+      const callA = mockUpsertSecret.mock.calls.find(
+        (call) => call[1] === "secret-a",
+      );
+      const callB = mockUpsertSecret.mock.calls.find(
+        (call) => call[1] === "secret-b",
+      );
+      expect(callA?.[5]).toEqual(known);
+      expect(callB?.[5]).toBeUndefined();
+    });
+
+    it("lists managed secrets once per cycle and reuses it for cleanup", async () => {
+      mockGetNamespaceSyncRequests.mockResolvedValue([
+        {
+          namespace: "default",
+          annotations: [
+            { provider: "alibaba-kms", secretNames: ["secret-a"] },
+          ],
+        },
+      ]);
+      mockSourceA.fetchSecret.mockResolvedValue({
+        provider: "alibaba-kms",
+        secretName: "secret-a",
+        data: { key: "value" },
+      });
+      mockListManagedSecrets.mockResolvedValue([
+        { namespace: "default", name: "cloudsync-secret-a" },
+        { namespace: "default", name: "cloudsync-orphan" },
+      ]);
+
+      const sync = new SecretSync(
+        mockK8sClient as unknown as KubernetesClient,
+        [mockSourceA],
+        createMockConfig(true) as Config,
+      );
+      await sync.runSync();
+
+      expect(mockListManagedSecrets).toHaveBeenCalledTimes(1);
+      expect(mockDeleteSecret).toHaveBeenCalledTimes(1);
+      expect(mockDeleteSecret).toHaveBeenCalledWith(
+        "default",
+        "cloudsync-orphan",
+        undefined,
+        expect.anything(),
+      );
+    });
+
+    it("falls back to a GET per target when the managed-secret list fails", async () => {
+      mockGetNamespaceSyncRequests.mockResolvedValue([
+        {
+          namespace: "default",
+          annotations: [
+            { provider: "alibaba-kms", secretNames: ["secret-a"] },
+          ],
+        },
+      ]);
+      mockSourceA.fetchSecret.mockResolvedValue({
+        provider: "alibaba-kms",
+        secretName: "secret-a",
+        data: { key: "value" },
+      });
+      mockListManagedSecrets.mockRejectedValue(new Error("forbidden"));
+
+      const sync = new SecretSync(
+        mockK8sClient as unknown as KubernetesClient,
+        [mockSourceA],
+        createMockConfig() as Config,
+      );
+      const result = await sync.runSync();
+
+      expect(mockUpsertSecret).toHaveBeenCalledTimes(1);
+      expect(mockUpsertSecret.mock.calls[0][5]).toBeUndefined();
+      expect(result.errors).toBe(0);
+    });
+
+    it("bounds orphan delete concurrency", async () => {
+      mockGetNamespaceSyncRequests.mockResolvedValue([]);
+      mockListManagedSecrets.mockResolvedValue(
+        Array.from({ length: 6 }, (_, i) => ({
+          namespace: "default",
+          name: `cloudsync-orphan-${i}`,
+        })),
+      );
+
+      let inFlight = 0;
+      let maxInFlight = 0;
+      mockDeleteSecret.mockImplementation(async () => {
+        inFlight++;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        inFlight--;
+      });
+
+      const sync = new SecretSync(
+        mockK8sClient as unknown as KubernetesClient,
+        [mockSourceA],
+        {
+          DELETE_ORPHANED_SECRETS: true,
+          ORPHAN_CLEANUP_DRY_RUN: false,
+          ORPHAN_CLEANUP_MAX_DELETIONS: 50,
+          SYNC_WRITE_CONCURRENCY: 2,
+        } as unknown as Config,
+      );
+      await sync.runSync();
+
+      expect(mockDeleteSecret).toHaveBeenCalledTimes(6);
+      expect(maxInFlight).toBe(2);
+    });
+
+    it("stops deleting orphans and reports cleanupAborted when the deadline fires", async () => {
+      jest.useFakeTimers();
+      try {
+        mockGetNamespaceSyncRequests.mockResolvedValue([]);
+        mockListManagedSecrets.mockResolvedValue(
+          Array.from({ length: 4 }, (_, i) => ({
+            namespace: "default",
+            name: `cloudsync-orphan-${i}`,
+          })),
+        );
+        mockDeleteSecret.mockImplementation(
+          (
+            _namespace: string,
+            _name: string,
+            _span: unknown,
+            signal?: AbortSignal,
+          ) =>
+            new Promise((_resolve, reject) => {
+              signal?.addEventListener("abort", () => reject(signal.reason));
+            }),
+        );
+
+        const sync = new SecretSync(
+          mockK8sClient as unknown as KubernetesClient,
+          [mockSourceA],
+          {
+            DELETE_ORPHANED_SECRETS: true,
+            ORPHAN_CLEANUP_DRY_RUN: false,
+            ORPHAN_CLEANUP_MAX_DELETIONS: 50,
+            SYNC_WRITE_CONCURRENCY: 2,
+            SYNC_CYCLE_TIMEOUT_SECONDS: 1,
+          } as unknown as Config,
+        );
+        const promise = sync.runSync();
+        await jest.advanceTimersByTimeAsync(1_000);
+        const result = await promise;
+
+        expect(result.cleanupAborted).toBe(true);
+        expect(mockDeleteSecret.mock.calls.length).toBeLessThan(4);
+      } finally {
+        jest.useRealTimers();
+      }
     });
 
     it("propagates the cycle abort signal to providers and Kubernetes", async () => {

@@ -116,6 +116,20 @@ export class SecretSync {
     const unknownProviders = new Set<string>();
     const unavailableProviders = new Set<string>();
 
+    // One metadata-only LIST per cycle, shared by the write phase (to seed
+    // ownership/change detection) and orphan cleanup. Cached only on success so
+    // a failed load can be retried by cleanup.
+    let managedSecrets: ManagedSecret[] | undefined;
+    const loadManagedSecrets = async (): Promise<ManagedSecret[]> => {
+      if (managedSecrets === undefined) {
+        managedSecrets = await this.k8sClient.listManagedSecrets(
+          rootSpan,
+          signal,
+        );
+      }
+      return managedSecrets;
+    };
+
     try {
       const requests = await this.k8sClient.getNamespaceSyncRequests(
         rootSpan,
@@ -354,6 +368,20 @@ export class SecretSync {
         }
 
         phase = "write secrets";
+        const knownByKey = new Map<string, ManagedSecret>();
+        if (upsertTargets.size > 0 && !signal.aborted) {
+          try {
+            for (const secret of await loadManagedSecrets()) {
+              knownByKey.set(`${secret.namespace}/${secret.name}`, secret);
+            }
+          } catch (error) {
+            if (!signal.aborted) {
+              logger.warn(
+                `Failed to list managed Secrets; falling back to a GET per target: ${toError(error).message}`,
+              );
+            }
+          }
+        }
         await mapWithConcurrency(
           [...upsertTargets.values()],
           this.getConcurrency(this.config.SYNC_WRITE_CONCURRENCY),
@@ -370,6 +398,9 @@ export class SecretSync {
                 outcome.result.data,
                 rootSpan,
                 signal,
+                knownByKey.get(
+                  `${target.namespace}/${target.k8sSecretName}`,
+                ),
               );
               if (action === "created") {
                 created++;
@@ -441,7 +472,9 @@ export class SecretSync {
         );
       } else {
         try {
+          const managed = await loadManagedSecrets();
           const orphanResult = await this.pruneOrphanedSecrets(
+            managed,
             expected,
             dryRun,
             maxDeletions,
@@ -608,13 +641,13 @@ export class SecretSync {
    * deletions threshold (fail-safe: nothing is deleted above it).
    */
   private async pruneOrphanedSecrets(
+    managed: ManagedSecret[],
     expected: Set<string>,
     dryRun: boolean,
     maxDeletions: number,
     parentSpan?: Span,
     signal?: AbortSignal,
   ): Promise<{ deleted: number; errors: number; aborted: boolean }> {
-    const managed = await this.k8sClient.listManagedSecrets(parentSpan, signal);
     const orphans: ManagedSecret[] = [];
     for (const secret of managed) {
       const key = `${secret.namespace}/${secret.name}`;
@@ -662,27 +695,43 @@ export class SecretSync {
 
     let deleted = 0;
     let deleteErrors = 0;
-    for (const { namespace, name } of orphans) {
-      if (signal?.aborted) {
-        return { deleted, errors: deleteErrors, aborted: true };
-      }
-      try {
-        await this.k8sClient.deleteSecret(namespace, name, parentSpan, signal);
-        deleted++;
-      } catch (error) {
+    let aborted = false;
+    await mapWithConcurrency(
+      orphans,
+      this.getConcurrency(this.config.SYNC_WRITE_CONCURRENCY),
+      async ({ namespace, name }) => {
         if (signal?.aborted) {
-          return { deleted, errors: deleteErrors, aborted: true };
+          aborted = true;
+          return;
         }
-        deleteErrors++;
-        logger.error(
-          `Failed to delete orphaned secret ${namespace}/${name}`,
-          toError(error),
-        );
-      }
-    }
+        try {
+          await this.k8sClient.deleteSecret(
+            namespace,
+            name,
+            parentSpan,
+            signal,
+          );
+          deleted++;
+        } catch (error) {
+          if (signal?.aborted) {
+            aborted = true;
+            return;
+          }
+          deleteErrors++;
+          logger.error(
+            `Failed to delete orphaned secret ${namespace}/${name}`,
+            toError(error),
+          );
+        }
+      },
+      signal,
+    );
     if (deleted > 0) {
       logger.info(`Orphan cleanup deleted ${deleted} secret(s)`);
     }
-    return { deleted, errors: deleteErrors, aborted: false };
+    if (signal?.aborted) {
+      aborted = true;
+    }
+    return { deleted, errors: deleteErrors, aborted };
   }
 }

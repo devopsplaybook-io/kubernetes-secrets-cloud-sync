@@ -1,5 +1,9 @@
 import { Config } from "./Config";
-import { KubernetesClient, hashSecretData } from "./KubernetesClient";
+import {
+  KubernetesClient,
+  PARTIAL_METADATA_ACCEPT,
+  hashSecretData,
+} from "./KubernetesClient";
 import { OTelSetTracer } from "./OTelContext";
 import { instanceIdForPrefix, isValidLabelValue, normalizeSecretName } from "./SecretName";
 
@@ -314,6 +318,52 @@ describe("KubernetesClient", () => {
       expect(result[0].annotations).toHaveLength(2);
       expect(result[0].annotations[0].provider).toBe("alibaba-kms");
       expect(result[0].annotations[1].provider).toBe("aws-secretsmanager");
+    });
+
+    it("paginates the cluster-wide namespace list with limit and _continue", async () => {
+      mockListNamespace
+        .mockResolvedValueOnce({
+          items: [
+            {
+              metadata: {
+                name: "ns-a",
+                annotations: {
+                  "secrets.cloudsync.devopsplaybook.io/alibaba-kms": "a",
+                },
+              },
+            },
+          ],
+          metadata: { _continue: "tok" },
+        })
+        .mockResolvedValueOnce({
+          items: [
+            {
+              metadata: {
+                name: "ns-b",
+                annotations: {
+                  "secrets.cloudsync.devopsplaybook.io/alibaba-kms": "b",
+                },
+              },
+            },
+          ],
+          metadata: {},
+        });
+
+      const result = await client.getNamespaceSyncRequests();
+
+      expect(result.map((request) => request.namespace)).toEqual([
+        "ns-a",
+        "ns-b",
+      ]);
+      expect(mockListNamespace).toHaveBeenCalledTimes(2);
+      expect(mockListNamespace.mock.calls[0][0]).toEqual({
+        limit: 500,
+        _continue: undefined,
+      });
+      expect(mockListNamespace.mock.calls[1][0]).toEqual({
+        limit: 500,
+        _continue: "tok",
+      });
     });
   });
 
@@ -820,6 +870,191 @@ describe("KubernetesClient", () => {
         }),
       });
     });
+
+    const managedKnown = (
+      dataHash: string | undefined,
+      labels?: Record<string, string>,
+    ) => ({
+      namespace: "default",
+      name: "cloudsync-my-secret",
+      sourceName: "my-secret",
+      labels: labels ?? {
+        "app.kubernetes.io/managed-by": "kubernetes-secrets-cloud-sync",
+        "cloudsync.devopsplaybook.io/instance": client.instanceId,
+        "cloudsync.devopsplaybook.io/secret-name": "my-secret",
+      },
+      dataHash,
+      resourceVersion: "42",
+    });
+
+    it("skips the GET and reports unchanged when the listed hash matches", async () => {
+      const data = { key: "value" };
+
+      await expect(
+        client.upsertSecret(
+          "default",
+          "my-secret",
+          data,
+          undefined,
+          undefined,
+          managedKnown(hashSecretData(data)),
+        ),
+      ).resolves.toBe("unchanged");
+
+      expect(mockReadNamespacedSecret).not.toHaveBeenCalled();
+      expect(mockPatchNamespacedSecret).not.toHaveBeenCalled();
+      expect(mockCreateNamespacedSecret).not.toHaveBeenCalled();
+    });
+
+    it("patches data from the listed metadata without a GET when the hash changed", async () => {
+      mockPatchNamespacedSecret.mockResolvedValue({});
+
+      await expect(
+        client.upsertSecret(
+          "default",
+          "my-secret",
+          { key: "new" },
+          undefined,
+          undefined,
+          managedKnown(hashSecretData({ key: "old" })),
+        ),
+      ).resolves.toBe("updated");
+
+      expect(mockReadNamespacedSecret).not.toHaveBeenCalled();
+      const body = mockPatchNamespacedSecret.mock.calls[0][0].body as Array<{
+        op: string;
+        path: string;
+        value?: any;
+      }>;
+      expect(body).toContainEqual({
+        op: "test",
+        path: "/metadata/resourceVersion",
+        value: "42",
+      });
+      expect(body.find((op) => op.path === "/data")?.value).toEqual(
+        encodeData({ key: "new" }),
+      );
+      expect(
+        body.find(
+          (op) =>
+            op.path ===
+            "/metadata/annotations/cloudsync.devopsplaybook.io~1data-hash",
+        )?.value,
+      ).toBe(hashSecretData({ key: "new" }));
+    });
+
+    it("clears data from the listed metadata when the desired payload is empty", async () => {
+      mockPatchNamespacedSecret.mockResolvedValue({});
+
+      await expect(
+        client.upsertSecret(
+          "default",
+          "my-secret",
+          {},
+          undefined,
+          undefined,
+          managedKnown(hashSecretData({ key: "old" })),
+        ),
+      ).resolves.toBe("updated");
+
+      expect(mockReadNamespacedSecret).not.toHaveBeenCalled();
+      const body = mockPatchNamespacedSecret.mock.calls[0][0].body as Array<{
+        op: string;
+        path: string;
+        value?: any;
+      }>;
+      expect(body.find((op) => op.path === "/data")?.value).toEqual({});
+    });
+
+    it("produces a metadata-only patch from the list when only a label is stale", async () => {
+      const data = { key: "value" };
+      mockPatchNamespacedSecret.mockResolvedValue({});
+
+      await expect(
+        client.upsertSecret(
+          "default",
+          "my-secret",
+          data,
+          undefined,
+          undefined,
+          managedKnown(hashSecretData(data), {
+            "app.kubernetes.io/managed-by": "kubernetes-secrets-cloud-sync",
+            "cloudsync.devopsplaybook.io/instance": client.instanceId,
+            "cloudsync.devopsplaybook.io/secret-name": "stale",
+          }),
+        ),
+      ).resolves.toBe("updated");
+
+      expect(mockReadNamespacedSecret).not.toHaveBeenCalled();
+      const body = mockPatchNamespacedSecret.mock.calls[0][0].body as Array<{
+        op: string;
+        path: string;
+        value?: unknown;
+      }>;
+      expect(body.some((op) => op.path === "/data")).toBe(false);
+      expect(body).toContainEqual({
+        op: "add",
+        path: "/metadata/labels/cloudsync.devopsplaybook.io~1secret-name",
+        value: "my-secret",
+      });
+    });
+
+    it("keeps the GET-first flow for names it cannot prove it manages", async () => {
+      const base = managedKnown("hash");
+      const cases = [
+        { ...base, name: "cloudsync-other" },
+        { ...base, labels: {} },
+        { ...base, dataHash: undefined },
+      ];
+
+      for (const known of cases) {
+        jest.clearAllMocks();
+        mockReadNamespacedSecret.mockRejectedValue(NOT_FOUND);
+        mockCreateNamespacedSecret.mockResolvedValue({});
+        await expect(
+          client.upsertSecret(
+            "default",
+            "my-secret",
+            { key: "value" },
+            undefined,
+            undefined,
+            known,
+          ),
+        ).resolves.toBe("created");
+        expect(mockReadNamespacedSecret).toHaveBeenCalledTimes(1);
+      }
+    });
+
+    it("re-reads and retries with a data compare when the listed patch conflicts", async () => {
+      mockPatchNamespacedSecret
+        .mockRejectedValueOnce(CONFLICT)
+        .mockResolvedValueOnce({});
+      mockReadNamespacedSecret.mockResolvedValue(
+        convergedSecret(client, "my-secret", { key: "old" }),
+      );
+
+      await expect(
+        client.upsertSecret(
+          "default",
+          "my-secret",
+          { key: "new" },
+          undefined,
+          undefined,
+          managedKnown(hashSecretData({ key: "old" })),
+        ),
+      ).resolves.toBe("updated");
+
+      expect(mockReadNamespacedSecret).toHaveBeenCalledTimes(1);
+      expect(mockPatchNamespacedSecret).toHaveBeenCalledTimes(2);
+      const retryBody = mockPatchNamespacedSecret.mock.calls[1][0].body as Array<{
+        op: string;
+        path: string;
+        value?: any;
+      }>;
+      expect(retryBody.find((op) => op.path === "/data")?.value).toEqual(
+        encodeData({ key: "new" }),
+      );
+    });
   });
 
   describe("listManagedSecrets", () => {
@@ -830,6 +1065,8 @@ describe("KubernetesClient", () => {
 
       expect(mockListSecretForAllNamespaces.mock.calls[0][0]).toEqual({
         labelSelector: `app.kubernetes.io/managed-by=kubernetes-secrets-cloud-sync,cloudsync.devopsplaybook.io/instance=${instanceIdForPrefix(config.ANNOTATION_PREFIX)}`,
+        limit: 500,
+        _continue: undefined,
       });
     });
 
@@ -884,6 +1121,83 @@ describe("KubernetesClient", () => {
         namespace: "default",
         name: "valid-secret",
         sourceName: undefined,
+      });
+    });
+
+    it("requests partial metadata so payloads are not downloaded", async () => {
+      mockListSecretForAllNamespaces.mockResolvedValue({
+        items: [],
+        metadata: {},
+      });
+
+      await client.listManagedSecrets();
+
+      const options = mockListSecretForAllNamespaces.mock.calls[0][1];
+      const middleware = options.middleware[options.middleware.length - 1];
+      const request = {
+        setHeaderParam: jest.fn(),
+        setSignal: jest.fn(),
+      };
+      await middleware.pre(request).toPromise();
+
+      expect(request.setHeaderParam).toHaveBeenCalledWith(
+        "Accept",
+        PARTIAL_METADATA_ACCEPT,
+      );
+    });
+
+    it("paginates the cluster-wide secret list with limit and _continue", async () => {
+      mockListSecretForAllNamespaces
+        .mockResolvedValueOnce({
+          items: [
+            {
+              metadata: {
+                namespace: "default",
+                name: "cloudsync-a",
+                labels: {
+                  "app.kubernetes.io/managed-by":
+                    "kubernetes-secrets-cloud-sync",
+                },
+                annotations: {
+                  "cloudsync.devopsplaybook.io/data-hash": "hash-a",
+                },
+                resourceVersion: "11",
+              },
+            },
+          ],
+          metadata: { _continue: "tok" },
+        })
+        .mockResolvedValueOnce({
+          items: [{ metadata: { namespace: "default", name: "cloudsync-b" } }],
+          metadata: {},
+        });
+
+      const result = await client.listManagedSecrets();
+
+      expect(result.map((secret) => secret.name)).toEqual([
+        "cloudsync-a",
+        "cloudsync-b",
+      ]);
+      expect(result[0]).toEqual({
+        namespace: "default",
+        name: "cloudsync-a",
+        sourceName: undefined,
+        labels: {
+          "app.kubernetes.io/managed-by": "kubernetes-secrets-cloud-sync",
+        },
+        dataHash: "hash-a",
+        resourceVersion: "11",
+      });
+      expect(mockListSecretForAllNamespaces).toHaveBeenCalledTimes(2);
+      expect(mockListSecretForAllNamespaces.mock.calls[0][0]).toEqual({
+        labelSelector: `app.kubernetes.io/managed-by=kubernetes-secrets-cloud-sync,cloudsync.devopsplaybook.io/instance=${instanceIdForPrefix(config.ANNOTATION_PREFIX)}`,
+        limit: 500,
+        _continue: undefined,
+      });
+      expect(mockListSecretForAllNamespaces.mock.calls[1][0]).toEqual({
+        labelSelector: `app.kubernetes.io/managed-by=kubernetes-secrets-cloud-sync,cloudsync.devopsplaybook.io/instance=${instanceIdForPrefix(config.ANNOTATION_PREFIX)}`,
+        limit: 500,
+        _continue: "tok",
       });
     });
   });
