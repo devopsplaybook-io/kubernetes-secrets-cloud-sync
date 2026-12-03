@@ -108,7 +108,7 @@ export function jobExitCode(
   if (result.errors > allowed) {
     return 1;
   }
-  if (result.secrets > 0 && result.succeededSecrets === 0) {
+  if (result.requestedSecrets > 0 && result.succeededSecrets === 0) {
     return 1;
   }
   return 0;
@@ -252,7 +252,7 @@ async function runJobMode(
         ? result.failedNamespaces.join(",")
         : "none";
       logger.info(
-        `Job sync summary: ${result.namespaces} namespace(s), ${result.succeededSecrets}/${result.secrets} secret(s) synced, ${result.errors} error(s), failed namespaces: ${failed}, exit code ${exitCode}`,
+        `Job sync summary: ${result.namespaces} namespace(s), ${result.succeededSecrets}/${result.secrets} scheduled secret(s) synced, ${result.skippedSecrets} skipped of ${result.requestedSecrets} requested, ${result.errors} error(s), failed namespaces: ${failed}, exit code ${exitCode}`,
       );
     }
 

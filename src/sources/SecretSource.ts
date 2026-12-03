@@ -1,4 +1,5 @@
 import { SecretData, SecretFetchResult } from "../types";
+import type { Config } from "../Config";
 
 /** Kubernetes Secret data keys must match this pattern. */
 export const K8S_SECRET_KEY_PATTERN = /^[-._a-zA-Z0-9]+$/;
@@ -9,6 +10,11 @@ export const MAX_SECRET_DATA_BYTES = 1024 * 1024;
 export interface SecretFetchOptions {
   /** Cycle deadline signal; providers must stop work when it aborts. */
   signal?: AbortSignal;
+  /**
+   * Frozen config snapshot for the running cycle. Sources must prefer it over
+   * their construction-time config so a mid-cycle reload cannot leak in.
+   */
+  config?: Config;
 }
 
 /**
@@ -41,9 +47,10 @@ export interface SecretSource {
 
   /**
    * Check if the secret source is properly configured and available.
+   * @param config - Optional cycle config snapshot; defaults to the live config
    * @returns true if the source is ready to fetch secrets
    */
-  isAvailable(): boolean;
+  isAvailable(config?: Config): boolean;
 
   /**
    * Optional per-cycle hook called once with every unique secret name the
@@ -70,7 +77,7 @@ export abstract class BaseSecretSource implements SecretSource {
     secretName: string,
     options?: SecretFetchOptions,
   ): Promise<SecretFetchResult>;
-  abstract isAvailable(): boolean;
+  abstract isAvailable(config?: Config): boolean;
 
   /**
    * Validate and normalize secret data into Kubernetes Secret entries.

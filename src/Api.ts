@@ -46,7 +46,7 @@ function outcomeOf(result: SyncRunResult): SyncOutcome {
   if (!result.namespaceListSucceeded) {
     return "failure";
   }
-  if (result.secrets > 0 && result.succeededSecrets === 0) {
+  if (result.requestedSecrets > 0 && result.succeededSecrets === 0) {
     return "failure";
   }
   return result.errors > 0 ? "partial" : "success";

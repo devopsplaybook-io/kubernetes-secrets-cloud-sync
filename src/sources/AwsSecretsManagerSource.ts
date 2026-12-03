@@ -114,7 +114,7 @@ export class AwsSecretsManagerSource extends BaseSecretSource {
     return this.buildResult(secretName, raw);
   }
 
-  isAvailable(): boolean {
-    return !!this.config.AWS_SECRETSMANAGER_REGION;
+  isAvailable(config: Config = this.config): boolean {
+    return !!config.AWS_SECRETSMANAGER_REGION;
   }
 }

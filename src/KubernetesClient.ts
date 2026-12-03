@@ -127,7 +127,7 @@ function secretDataEquals(
  * Kubernetes API client for namespace and secret operations.
  */
 export class KubernetesClient {
-  private k8sApi: any;
+  private k8sApi: k8s.CoreV1Api;
   private readonly annotationPrefix: string;
   public readonly secretNamePrefix: string;
   public readonly instanceId: string;
@@ -325,49 +325,16 @@ export class KubernetesClient {
       signal,
     );
     if (!existing) {
-      try {
-        await this.createSecret(
-          namespace,
-          this.buildSecretBody(
-            k8sSecretName,
-            secretName,
-            encodedData,
-            hash,
-          ),
-          k8sSecretName,
-          parentSpan,
-          signal,
-        );
-        logger.info(
-          `Created secret: ${namespace}/${k8sSecretName} (source "${secretName}", ${keyCount} keys)`,
-        );
-        return "created";
-      } catch (error: unknown) {
-        if (this.getErrorStatusCode(error) !== 409) {
-          throw error;
-        }
-        // A concurrent create won the race: fall through to the update path.
-        const raced = await this.getSecret(
-          namespace,
-          k8sSecretName,
-          parentSpan,
-          signal,
-        );
-        if (!raced) {
-          throw error;
-        }
-        return await this.updateExistingSecret(
-          namespace,
-          k8sSecretName,
-          secretName,
-          raced,
-          encodedData,
-          hash,
-          keyCount,
-          parentSpan,
-          signal,
-        );
-      }
+      return await this.createSecretOrUpdateOnConflict(
+        namespace,
+        k8sSecretName,
+        secretName,
+        encodedData,
+        hash,
+        keyCount,
+        parentSpan,
+        signal,
+      );
     }
 
     return await this.updateExistingSecret(
@@ -507,6 +474,61 @@ export class KubernetesClient {
     };
   }
 
+  /**
+   * Create a Secret, converting a concurrent-create 409 into a re-read +
+   * update instead of failing the cycle. Used by the initial create and by
+   * both recreate paths so a race can never leave the Secret unwritten.
+   */
+  private async createSecretOrUpdateOnConflict(
+    namespace: string,
+    k8sSecretName: string,
+    sourceName: string,
+    encodedData: Record<string, string>,
+    hash: string,
+    keyCount: number,
+    parentSpan?: Span,
+    signal?: AbortSignal,
+  ): Promise<UpsertResult> {
+    try {
+      await this.createSecret(
+        namespace,
+        this.buildSecretBody(k8sSecretName, sourceName, encodedData, hash),
+        k8sSecretName,
+        parentSpan,
+        signal,
+      );
+      logger.info(
+        `Created secret: ${namespace}/${k8sSecretName} (source "${sourceName}", ${keyCount} keys)`,
+      );
+      return "created";
+    } catch (error: unknown) {
+      if (this.getErrorStatusCode(error) !== 409) {
+        throw error;
+      }
+      // A concurrent create won the race: re-read and fall through to update.
+      const raced = await this.getSecret(
+        namespace,
+        k8sSecretName,
+        parentSpan,
+        signal,
+      );
+      if (!raced) {
+        throw error;
+      }
+      return await this.updateExistingSecret(
+        namespace,
+        k8sSecretName,
+        sourceName,
+        raced,
+        encodedData,
+        hash,
+        keyCount,
+        parentSpan,
+        signal,
+      );
+    }
+  }
+
   private async updateExistingSecret(
     namespace: string,
     k8sSecretName: string,
@@ -543,23 +565,18 @@ export class KubernetesClient {
     } catch (error: unknown) {
       const statusCode = this.getErrorStatusCode(error);
       if (statusCode === 404) {
-        // Deleted between GET and PATCH: recreate it.
-        await this.createSecret(
+        // Deleted between GET and PATCH: recreate it (409-safe if a concurrent
+        // create wins the race).
+        return await this.createSecretOrUpdateOnConflict(
           namespace,
-          this.buildSecretBody(
-            k8sSecretName,
-            sourceName,
-            encodedData,
-            hash,
-          ),
           k8sSecretName,
+          sourceName,
+          encodedData,
+          hash,
+          keyCount,
           parentSpan,
           signal,
         );
-        logger.info(
-          `Created secret: ${namespace}/${k8sSecretName} (source "${sourceName}", ${keyCount} keys)`,
-        );
-        return "created";
       }
       if (statusCode !== 409) {
         throw error;
@@ -578,22 +595,16 @@ export class KubernetesClient {
         signal,
       );
       if (!fresh) {
-        await this.createSecret(
+        return await this.createSecretOrUpdateOnConflict(
           namespace,
-          this.buildSecretBody(
-            k8sSecretName,
-            sourceName,
-            encodedData,
-            hash,
-          ),
           k8sSecretName,
+          sourceName,
+          encodedData,
+          hash,
+          keyCount,
           parentSpan,
           signal,
         );
-        logger.info(
-          `Created secret: ${namespace}/${k8sSecretName} (source "${sourceName}", ${keyCount} keys)`,
-        );
-        return "created";
       }
       const retriedOwnership = this.assertOwnership(
         namespace,

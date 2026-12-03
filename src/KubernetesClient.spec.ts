@@ -843,6 +843,43 @@ describe("KubernetesClient", () => {
       });
     });
 
+    it("updates the secret when the recreate after a patch 404 loses the create race (409)", async () => {
+      mockReadNamespacedSecret.mockResolvedValue(managedSecret());
+      mockPatchNamespacedSecret
+        .mockRejectedValueOnce(NOT_FOUND)
+        .mockResolvedValueOnce({});
+      mockCreateNamespacedSecret.mockRejectedValueOnce(CONFLICT);
+
+      const result = await client.upsertSecret("default", "my-secret", {
+        key: "value",
+      });
+
+      expect(result).toBe("updated");
+      expect(mockCreateNamespacedSecret).toHaveBeenCalledTimes(1);
+      expect(mockReadNamespacedSecret).toHaveBeenCalledTimes(2);
+      expect(mockPatchNamespacedSecret).toHaveBeenCalledTimes(2);
+    });
+
+    it("updates the secret when a 409 re-read returns null and the recreate races (409)", async () => {
+      mockReadNamespacedSecret
+        .mockResolvedValueOnce(managedSecret())
+        .mockRejectedValueOnce(NOT_FOUND)
+        .mockResolvedValueOnce(managedSecret());
+      mockPatchNamespacedSecret
+        .mockRejectedValueOnce(CONFLICT)
+        .mockResolvedValueOnce({});
+      mockCreateNamespacedSecret.mockRejectedValueOnce(CONFLICT);
+
+      const result = await client.upsertSecret("default", "my-secret", {
+        key: "value",
+      });
+
+      expect(result).toBe("updated");
+      expect(mockCreateNamespacedSecret).toHaveBeenCalledTimes(1);
+      expect(mockReadNamespacedSecret).toHaveBeenCalledTimes(3);
+      expect(mockPatchNamespacedSecret).toHaveBeenCalledTimes(2);
+    });
+
     it("propagates non-404 errors from the initial GET", async () => {
       mockReadNamespacedSecret.mockRejectedValue(
         Object.assign(new Error("Forbidden"), { code: 403 }),
