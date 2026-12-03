@@ -56,6 +56,7 @@ describe("Config", () => {
     delete process.env.RESTIC_MAX_SNAPSHOT_AGE_SECONDS;
     delete process.env.RESTIC_MAX_OUTPUT_BYTES;
     delete process.env.SYNC_MAX_SECRETS_PER_ANNOTATION;
+    delete process.env.ALIBABA_KMS_SECURITY_TOKEN;
     delete process.env.API_PORT;
     delete process.env.API_HOST;
     delete process.env.API_AUTH_TOKEN;
@@ -110,6 +111,7 @@ describe("Config", () => {
       expect(config.API_HOST).toBe("127.0.0.1");
       expect(config.API_AUTH_TOKEN).toBe("");
       expect(config.API_SYNC_MIN_INTERVAL_SECONDS).toBe(10);
+      expect(config.ALIBABA_KMS_SECURITY_TOKEN).toBe("");
     });
   });
 
@@ -184,6 +186,7 @@ describe("Config", () => {
       const secrets = {
         alibabaKeyId: "alibaba-key-id-PLACEHOLDER",
         alibabaKeySecret: "alibaba-key-secret-PLACEHOLDER",
+        alibabaSecurityToken: "alibaba-security-token-PLACEHOLDER",
         awsKeyId: "aws-key-id-PLACEHOLDER",
         awsSecret: "aws-secret-access-PLACEHOLDER",
         resticUser: "restic-user-PLACEHOLDER",
@@ -197,6 +200,7 @@ describe("Config", () => {
       mockReadJson.mockResolvedValue({
         ALIBABA_KMS_ACCESS_KEY_ID: secrets.alibabaKeyId,
         ALIBABA_KMS_ACCESS_KEY_SECRET: secrets.alibabaKeySecret,
+        ALIBABA_KMS_SECURITY_TOKEN: secrets.alibabaSecurityToken,
         AWS_SECRETSMANAGER_ACCESS_KEY_ID: secrets.awsKeyId,
         AWS_SECRETSMANAGER_SECRET_ACCESS_KEY: secrets.awsSecret,
         RESTIC_REPOSITORY: `s3:https://${secrets.resticUser}:${secrets.resticUserPass}@example.com/repo`,
@@ -221,6 +225,9 @@ describe("Config", () => {
       expect(output).toContain("RESTIC_REPOSITORY: ********************");
       expect(output).toContain("RESTIC_PASSWORD: ********************");
       expect(output).toContain("RESTIC_OPTIONS: ********************");
+      expect(output).toContain(
+        "ALIBABA_KMS_SECURITY_TOKEN: ********************",
+      );
       expect(output).toContain(
         "API_AUTH_TOKEN: ******************** (from environment)",
       );

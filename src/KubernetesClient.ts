@@ -28,6 +28,9 @@ const RETRY_AFTER_MAX_MS = 30_000;
 /** Page size for the cluster-wide LIST calls (the server may return fewer). */
 const LIST_PAGE_LIMIT = 500;
 
+/** Reserved annotation suffix that holds the per-namespace allow-list. */
+const ALLOWED_SOURCES_SUFFIX = "allowed-sources";
+
 /**
  * Negotiates a metadata-only LIST so a cluster-wide listing does not download
  * every Secret payload. The generated client deserializes the returned
@@ -197,9 +200,11 @@ export class KubernetesClient {
           continue;
         }
 
+        const allowedSources = this.parseAllowedSources(annotations);
         requests.push({
           namespace: namespaceName,
           annotations: annotationEntries,
+          ...(allowedSources !== undefined ? { allowedSources } : {}),
         });
       }
 
@@ -226,7 +231,7 @@ export class KubernetesClient {
       }
 
       const provider = key.substring(this.annotationPrefix.length + 1);
-      if (!provider) {
+      if (!provider || provider === ALLOWED_SOURCES_SUFFIX) {
         continue;
       }
 
@@ -241,6 +246,37 @@ export class KubernetesClient {
     }
 
     return entries;
+  }
+
+  /**
+   * Parse the reserved allow-list annotation. Returns `undefined` when the key
+   * is absent (no restriction), otherwise the normalized list of provider
+   * suffixes; an empty value yields `[]` (deny every source). Entries may be
+   * written as suffixes or full keys (`<prefix>/<provider>`); they are trimmed,
+   * empties dropped and duplicates removed in first-seen order.
+   */
+  private parseAllowedSources(
+    annotations: Record<string, string>,
+  ): string[] | undefined {
+    const key = `${this.annotationPrefix}/${ALLOWED_SOURCES_SUFFIX}`;
+    if (!Object.prototype.hasOwnProperty.call(annotations, key)) {
+      return undefined;
+    }
+    const value = annotations[key] ?? "";
+    const seen = new Set<string>();
+    const allowed: string[] = [];
+    for (const raw of value.split(",")) {
+      let entry = raw.trim();
+      if (entry.startsWith(this.annotationPrefix + "/")) {
+        entry = entry.substring(this.annotationPrefix.length + 1);
+      }
+      if (entry.length === 0 || seen.has(entry)) {
+        continue;
+      }
+      seen.add(entry);
+      allowed.push(entry);
+    }
+    return allowed;
   }
 
   /**

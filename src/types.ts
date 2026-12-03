@@ -29,6 +29,11 @@ export interface NamespaceSyncRequest {
   namespace: string;
   /** Parsed annotation entries */
   annotations: AnnotationEntry[];
+  /**
+   * Providers permitted in this namespace by the reserved allow-list
+   * annotation. `undefined` = no restriction, `[]` = deny every source.
+   */
+  allowedSources?: string[];
 }
 
 /** Structured outcome of one full sync cycle. */
@@ -53,6 +58,8 @@ export interface SyncRunResult {
   unknownProviders: string[];
   /** Providers that are registered but report isAvailable() === false */
   unavailableProviders: string[];
+  /** Providers referenced by annotations but rejected by the namespace allow-list */
+  disallowedProviders: string[];
   /** Whether orphan cleanup stopped early (deletion threshold or deadline) */
   cleanupAborted: boolean;
   /** Whether the cycle deadline aborted the run */

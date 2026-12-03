@@ -1,5 +1,6 @@
 import Kms20160120, { GetSecretValueRequest } from "@alicloud/kms20160120";
 import { Config as OpenApiConfig } from "@alicloud/openapi-client";
+import Credential from "@alicloud/credentials";
 import { RuntimeOptions } from "@alicloud/tea-util";
 import { BaseSecretSource, SecretFetchOptions } from "./SecretSource";
 import { Config } from "../Config";
@@ -37,6 +38,12 @@ const RETRYABLE_MESSAGE_HINTS = [
  *
  * Annotation key: secrets.cloudsync.devopsplaybook.io/alibaba-kms
  * Annotation value: comma-separated list of KMS secret names
+ *
+ * Credentials are resolved in the following order:
+ * 1. Explicit ALIBABA_KMS_ACCESS_KEY_ID / ALIBABA_KMS_ACCESS_KEY_SECRET
+ *    (optionally with ALIBABA_KMS_SECURITY_TOKEN for STS)
+ * 2. Alibaba SDK default credential chain (env/STS, ECS RAM role, RRSA/OIDC,
+ *    credentials URI), matching the AWS default-chain behaviour
  */
 export class AlibabaKmsSource extends BaseSecretSource {
   readonly providerName = "alibaba-kms";
@@ -51,22 +58,54 @@ export class AlibabaKmsSource extends BaseSecretSource {
   async init(): Promise<void> {
     if (!this.isAvailable()) {
       logger.warn(
-        "Alibaba KMS source not configured. Required: ALIBABA_KMS_REGION, ALIBABA_KMS_ACCESS_KEY_ID, ALIBABA_KMS_ACCESS_KEY_SECRET",
+        "Alibaba KMS source not configured. Required: ALIBABA_KMS_REGION; credentials: static ALIBABA_KMS_ACCESS_KEY_ID/SECRET or the default credential chain",
       );
       return;
     }
 
-    const openApiConfig = new OpenApiConfig({
-      accessKeyId: this.config.ALIBABA_KMS_ACCESS_KEY_ID,
-      accessKeySecret: this.config.ALIBABA_KMS_ACCESS_KEY_SECRET,
+    const accessKeyId = this.config.ALIBABA_KMS_ACCESS_KEY_ID;
+    const accessKeySecret = this.config.ALIBABA_KMS_ACCESS_KEY_SECRET;
+    const securityToken = this.config.ALIBABA_KMS_SECURITY_TOKEN;
+
+    const props: {
+      regionId: string;
+      endpoint: string;
+      accessKeyId?: string;
+      accessKeySecret?: string;
+      securityToken?: string;
+      credential?: Credential;
+    } = {
       regionId: this.config.ALIBABA_KMS_REGION,
       endpoint: `kms.${this.config.ALIBABA_KMS_REGION}.aliyuncs.com`,
-    });
+    };
 
-    this.client = new Kms20160120(openApiConfig);
-    logger.info(
-      `Alibaba KMS client initialized (region: ${this.config.ALIBABA_KMS_REGION})`,
-    );
+    if (accessKeyId && accessKeySecret) {
+      props.accessKeyId = accessKeyId;
+      props.accessKeySecret = accessKeySecret;
+      if (securityToken) {
+        props.securityToken = securityToken;
+      }
+      logger.info(
+        `Alibaba KMS client initialized with static credentials${securityToken ? " (STS)" : ""} (region: ${this.config.ALIBABA_KMS_REGION})`,
+      );
+    } else {
+      if (accessKeyId || accessKeySecret) {
+        logger.warn(
+          "ALIBABA_KMS_ACCESS_KEY_ID and ALIBABA_KMS_ACCESS_KEY_SECRET must be set together; ignoring the incomplete pair and using the default credential chain",
+        );
+      }
+      if (securityToken) {
+        logger.warn(
+          "ALIBABA_KMS_SECURITY_TOKEN is set without ALIBABA_KMS_ACCESS_KEY_ID/SECRET; ignoring it and using the default credential chain",
+        );
+      }
+      props.credential = new Credential();
+      logger.info(
+        `Alibaba KMS client initialized with default credential chain (region: ${this.config.ALIBABA_KMS_REGION})`,
+      );
+    }
+
+    this.client = new Kms20160120(new OpenApiConfig(props));
   }
 
   async fetchSecret(
@@ -128,11 +167,7 @@ export class AlibabaKmsSource extends BaseSecretSource {
   }
 
   isAvailable(config: Config = this.config): boolean {
-    return !!(
-      config.ALIBABA_KMS_REGION &&
-      config.ALIBABA_KMS_ACCESS_KEY_ID &&
-      config.ALIBABA_KMS_ACCESS_KEY_SECRET
-    );
+    return !!config.ALIBABA_KMS_REGION;
   }
 
   private async callWithRetry(

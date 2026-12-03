@@ -256,6 +256,149 @@ describe("SecretSync", () => {
       expect(result.failedNamespaces).toEqual(["default"]);
     });
 
+    it("should reject a provider not permitted by the namespace allow-list", async () => {
+      mockGetNamespaceSyncRequests.mockResolvedValue([
+        {
+          namespace: "default",
+          annotations: [
+            { provider: "alibaba-kms", secretNames: ["secret-a"] },
+            { provider: "aws-secretsmanager", secretNames: ["secret-b"] },
+          ],
+          allowedSources: ["alibaba-kms"],
+        },
+      ]);
+
+      mockSourceA.fetchSecret.mockResolvedValue({
+        provider: "alibaba-kms",
+        secretName: "secret-a",
+        data: { key: "value" },
+      });
+
+      const sync = new SecretSync(
+        mockK8sClient as unknown as KubernetesClient,
+        [mockSourceA, mockSourceB],
+        createMockConfig() as Config,
+      );
+      const result = await sync.runSync();
+
+      expect(mockSourceA.fetchSecret).toHaveBeenCalledTimes(1);
+      expect(mockSourceB.fetchSecret).not.toHaveBeenCalled();
+      expect(mockUpsertSecret).toHaveBeenCalledTimes(1);
+      expect(mockUpsertSecret).toHaveBeenCalledWith(
+        "default",
+        "secret-a",
+        { key: "value" },
+        undefined,
+        expect.anything(),
+        undefined,
+      );
+      expect(result.disallowedProviders).toEqual(["aws-secretsmanager"]);
+      expect(result.errors).toBe(1);
+      expect(result.failedNamespaces).toEqual(["default"]);
+      expect(result.requestedSecrets).toBe(2);
+      expect(result.secrets).toBe(1);
+      expect(result.skippedSecrets).toBe(1);
+      expect(result.succeededSecrets).toBe(1);
+    });
+
+    it("should deny every annotation when the allow-list is empty", async () => {
+      mockGetNamespaceSyncRequests.mockResolvedValue([
+        {
+          namespace: "default",
+          annotations: [{ provider: "alibaba-kms", secretNames: ["secret-a"] }],
+          allowedSources: [],
+        },
+      ]);
+
+      const sync = new SecretSync(
+        mockK8sClient as unknown as KubernetesClient,
+        [mockSourceA],
+        createMockConfig() as Config,
+      );
+      const result = await sync.runSync();
+
+      expect(mockSourceA.fetchSecret).not.toHaveBeenCalled();
+      expect(mockUpsertSecret).not.toHaveBeenCalled();
+      expect(result.disallowedProviders).toEqual(["alibaba-kms"]);
+      expect(result.errors).toBe(1);
+      expect(result.failedNamespaces).toEqual(["default"]);
+      expect(result.requestedSecrets).toBe(1);
+      expect(result.secrets).toBe(0);
+      expect(result.skippedSecrets).toBe(1);
+    });
+
+    it("should warn about an unknown allow-list entry without failing the namespace", async () => {
+      mockGetNamespaceSyncRequests.mockResolvedValue([
+        {
+          namespace: "default",
+          annotations: [{ provider: "alibaba-kms", secretNames: ["secret-a"] }],
+          allowedSources: ["alibaba-kms", "ghost-source"],
+        },
+      ]);
+
+      mockSourceA.fetchSecret.mockResolvedValue({
+        provider: "alibaba-kms",
+        secretName: "secret-a",
+        data: { key: "value" },
+      });
+
+      const warn = jest
+        .spyOn(console, "warn")
+        .mockImplementation(() => undefined);
+      try {
+        const sync = new SecretSync(
+          mockK8sClient as unknown as KubernetesClient,
+          [mockSourceA],
+          createMockConfig() as Config,
+        );
+        const result = await sync.runSync();
+
+        expect(warn).toHaveBeenCalledWith(
+          expect.stringContaining('unknown source "ghost-source"'),
+        );
+        expect(result.errors).toBe(0);
+        expect(result.disallowedProviders).toEqual([]);
+        expect(result.failedNamespaces).toEqual([]);
+        expect(mockUpsertSecret).toHaveBeenCalledTimes(1);
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it("should not orphan a managed Secret whose source became disallowed", async () => {
+      mockGetNamespaceSyncRequests.mockResolvedValue([
+        {
+          namespace: "default",
+          annotations: [
+            { provider: "alibaba-kms", secretNames: ["secret-a"] },
+            { provider: "aws-secretsmanager", secretNames: ["secret-b"] },
+          ],
+          allowedSources: ["alibaba-kms"],
+        },
+      ]);
+
+      mockSourceA.fetchSecret.mockResolvedValue({
+        provider: "alibaba-kms",
+        secretName: "secret-a",
+        data: { key: "value" },
+      });
+      mockListManagedSecrets.mockResolvedValue([
+        { namespace: "default", name: "cloudsync-secret-a" },
+        { namespace: "default", name: "cloudsync-secret-b" },
+      ]);
+
+      const sync = new SecretSync(
+        mockK8sClient as unknown as KubernetesClient,
+        [mockSourceA, mockSourceB],
+        createMockConfig(true) as Config,
+      );
+      await sync.runSync();
+
+      // secret-b stays in the expected set because its annotation is still
+      // present, even though the allow-list blocked the fetch.
+      expect(mockDeleteSecret).not.toHaveBeenCalled();
+    });
+
     it("should gracefully handle errors when namespace listing fails", async () => {
       mockGetNamespaceSyncRequests.mockRejectedValue(
         new Error("API connection failed"),

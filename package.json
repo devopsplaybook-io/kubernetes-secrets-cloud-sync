@@ -1,6 +1,6 @@
 {
   "name": "kubernetes-secrets-cloud-sync",
-  "version": "0.18.0",
+  "version": "0.19.0",
   "author": "",
   "license": "MIT",
   "engines": {
@@ -16,6 +16,7 @@
     "dev:test": "NODE_ENV=dev jest --watch --config='jest.config.js'"
   },
   "dependencies": {
+    "@alicloud/credentials": "2.4.7",
     "@alicloud/kms20160120": "^3.3.2",
     "@alicloud/openapi-client": "^0.4.15",
     "@alicloud/tea-util": "^1.4.11",

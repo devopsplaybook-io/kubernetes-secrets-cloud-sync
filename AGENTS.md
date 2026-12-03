@@ -68,6 +68,8 @@ secrets.cloudsync.devopsplaybook.io/<provider-name>: <comma-separated-secret-nam
 
 Multiple providers per namespace are supported via multiple annotations. Secret names in annotations map to cloud provider secret identifiers.
 
+The suffix `allowed-sources` is reserved and never treated as a provider: `<prefix>/allowed-sources` is the opt-in per-namespace allow-list (comma-separated provider suffixes, or full keys normalized by stripping `<prefix>/`). Absent = unrestricted; present-but-empty = deny all. Entries matching no registered provider only log a warning.
+
 ### Sync Flow
 
 Every cycle runs under a deadline (`SYNC_CYCLE_TIMEOUT_SECONDS`) enforced by an
@@ -77,7 +79,7 @@ running when the deadline fires is aborted, the cycle counts one error, sets
 `deadlineExceeded`, and `jobExitCode()` exits 1.
 
 1. `KubernetesClient.getNamespaceSyncRequests()` - lists all namespaces, parses sync annotations
-2. `SecretSync` pre-collects the union of requested secrets per provider and per-namespace upsert targets; colliding names are skipped (others continue), and each unique `(provider, secret)` is fetched exactly once per cycle. A provider annotation with more than `SYNC_MAX_SECRETS_PER_ANNOTATION` names is skipped as a whole with one error naming the namespace/provider/count/limit, and the namespace is marked failed
+2. `SecretSync` pre-collects the union of requested secrets per provider and per-namespace upsert targets; colliding names are skipped (others continue), and each unique `(provider, secret)` is fetched exactly once per cycle. Before the provider lookup/fetch is scheduled, each annotation is checked against the namespace's `allowed-sources` allow-list: a provider not on the list is rejected with one error naming the namespace/provider/list, marks the namespace failed and is reported in `disallowedProviders`; existing Secrets are not deleted because the expected set still includes every annotation. A provider annotation with more than `SYNC_MAX_SECRETS_PER_ANNOTATION` names is skipped as a whole with one error naming the namespace/provider/count/limit, and the namespace is marked failed
 3. Providers that are not registered in the annotation, or registered but unavailable, are **not** silently skipped: each one is logged distinctly, added to `unknownProviders` / `unavailableProviders`, marks the namespace as failed and counts an error, so the run cannot report success and the job exits non-zero. A secret missing from an available provider is logged separately as a not-found and counts as a fetch failure.
 4. Sources that implement `beginCycle(secretNames, options)` are called once per cycle with the union of names (Restic resolves its snapshot there); `SecretSync` applies bounded `SYNC_FETCH_CONCURRENCY` for fetching and `SYNC_WRITE_CONCURRENCY` for Kubernetes writes, with per-item error isolation; `endCycle()` always runs in `finally`
 5. `KubernetesClient.upsertSecret()` - enforce the instance-aware ownership guard (see below), then create or patch with an RFC 6902 JSON Patch. Before the write phase, one paginated, metadata-only (partial-metadata) LIST of the instance's Secrets seeds ownership and change detection, so an already-managed Secret with a recorded `data-hash` is not re-read with a per-Secret GET; a GET is still done for unknown, foreign, adopted and legacy (no `data-hash`) names. Per-key `add`/`remove` operations touch only labels/annotations this controller owns, so concurrent writers of other keys are not clobbered; the patch starts with `test /metadata/resourceVersion` so a Secret changed since the read fails with 409. On conflict the client re-reads, re-asserts ownership and retries the patch once. Both the `cloudsync.devopsplaybook.io/data-hash` annotation and the actual data are compared first: unchanged Secrets are not written, metadata-only changes produce a metadata-only patch, and a payload change patches `data` together with the new hash. Legacy Secrets without a `data-hash` annotation only get metadata patched on the first cycle.
@@ -185,7 +187,11 @@ is a valid label value (<= 63 chars). `src/SecretName.ts` holds the pure helpers
   are stringified, `null`/`undefined` skipped.
 - AWS `SecretBinary` and Alibaba `secretDataType=binary` are stored base64 under
   the `binary` key; Alibaba KMS calls retry transient errors (3 attempts,
-  exponential jitter).
+  exponential jitter). Alibaba credentials resolve as static
+  `ALIBABA_KMS_ACCESS_KEY_ID`/`ALIBABA_KMS_ACCESS_KEY_SECRET` (optionally with
+  `ALIBABA_KMS_SECURITY_TOKEN`) first, then the SDK default credential chain
+  (`credential: new Credential()`); an incomplete static pair logs a warning and
+  falls back to the chain, and the security token is ignored without the pair.
 - Provider text payload behavior differs and is covered by tests; do not
   "normalize" it without an explicit decision (it would break existing secrets
   or hide malformed files). AWS stores non-JSON text and JSON scalars/arrays
@@ -216,11 +222,13 @@ is a valid label value (<= 63 chars). `src/SecretName.ts` holds the pure helpers
 
 The controller holds account-wide cloud credentials and a ClusterRole over all
 Secrets: anyone who can patch a namespace's `secrets.cloudsync.devopsplaybook.io/*`
-annotations can copy any readable cloud secret into that namespace. There is no
-built-in per-namespace allow-list; the README documents the mandatory controls
+annotations can copy any readable cloud secret into that namespace. An **opt-in**
+per-namespace allow-list (`<prefix>/allowed-sources`) lets a namespace restrict
+which providers it may use, but it is absent by default and is a guardrail, not
+a replacement for access control. The README documents the mandatory controls
 (RBAC on namespaces, a `ValidatingAdmissionPolicy` denying annotation edits by
-untrusted users, one instance per trust boundary, narrowly scoped credentials,
-private API binding). Do not weaken those defaults in code.
+untrusted users, the allow-list, one instance per trust boundary, narrowly
+scoped credentials, private API binding). Do not weaken those defaults in code.
 
 ## Configuration
 
@@ -259,6 +267,7 @@ Key configuration values:
 - `RESTIC_MAX_SNAPSHOT_AGE_SECONDS` - optional freshness guard: when > 0, the newest snapshot must be younger than this; the restic source fails the cycle when stale (default: `0` = disabled, because snapshots are event-driven)
 - `RESTIC_MAX_OUTPUT_BYTES` - per-stream stdout/stderr cap for one invocation (default: `8388608` = 8 MiB, clamped 65536-268435456)
 - Provider-specific: region, credentials for Alibaba KMS / AWS Secrets Manager / Restic
+- Alibaba KMS credentials are resolved at startup (restart-only): the static pair `ALIBABA_KMS_ACCESS_KEY_ID` / `ALIBABA_KMS_ACCESS_KEY_SECRET` (optional, with optional `ALIBABA_KMS_SECURITY_TOKEN` for STS) takes precedence; when absent or incomplete the SDK default credential chain is used (env/STS, ECS RAM role, RRSA/OIDC, credentials URI). `ALIBABA_KMS_REGION` is the only required setting (`isAvailable()` is region-only). AWS keeps the same static-then-default-chain behaviour.
 
 Boolean config values accept `true`, `"true"`, or `"1"` (string or boolean).
 

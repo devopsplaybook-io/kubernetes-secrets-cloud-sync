@@ -11,9 +11,11 @@ ClusterRole that grants access to Secrets in every namespace.
 Anyone able to patch a namespace's sync annotations
 (`secrets.cloudsync.devopsplaybook.io/*`) can ask the controller to copy any
 secret readable by those credentials — including by guessing its name — into
-that namespace, where they can read it. The controller has no built-in
-per-namespace allow-list: **isolation depends entirely on the controls below,
-so they are mandatory, not optional.**
+that namespace, where they can read it. The controller supports an **opt-in**
+per-namespace allow-list (control 3 below and
+[Per-namespace source allow-list](#per-namespace-source-allow-list)), but it is
+absent by default: **isolation still depends entirely on the controls below, so
+they are mandatory, not optional.**
 
 ### Mandatory deployment controls
 
@@ -101,26 +103,117 @@ so they are mandatory, not optional.**
      validationActions: ["Deny"]
    ```
 
-3. **Run one controller instance per trust boundary and scope cloud
+   The allow-list annotation `secrets.cloudsync.devopsplaybook.io/allowed-sources`
+   (control 3) lives under the same prefix, so this policy protects it as well:
+   only trusted users can widen or narrow a namespace's allow-list.
+
+   Optionally, reject a Namespace whose provider annotations are not all listed
+   in its own `allowed-sources`. This makes the allow-list self-consistent at
+   admission time. The CEL below is **indicative**: validate and dry-run it
+   against your Kubernetes version (the `filter`/`all` macros and the
+   `annotations` map handling are version-sensitive).
+
+   ```yaml
+   apiVersion: admissionregistration.k8s.io/v1
+   kind: ValidatingAdmissionPolicy
+   metadata:
+     name: kubernetes-secrets-cloud-sync-allow-list
+   spec:
+     failurePolicy: Fail
+     matchConstraints:
+       resourceRules:
+         - apiGroups: [""]
+           apiVersions: ["v1"]
+           operations: ["CREATE", "UPDATE"]
+           resources: ["namespaces"]
+     variables:
+       - name: prefix
+         expression: "'secrets.cloudsync.devopsplaybook.io/'"
+       - name: providerKeys
+         expression: >-
+           has(request.object.metadata.annotations) ?
+             request.object.metadata.annotations.filter(
+               k, k.startsWith(variables.prefix) &&
+                  k != variables.prefix + "allowed-sources") : []
+     validations:
+       - expression: >-
+           size(variables.providerKeys) == 0 ||
+           (request.object.metadata.annotations.exists(
+              k, k == variables.prefix + "allowed-sources") &&
+            variables.providerKeys.all(k,
+              request.object.metadata.annotations[variables.prefix + "allowed-sources"]
+                .split(",").exists(e,
+                  e.trim() == k ||
+                  e.trim() == k.substring(size(variables.prefix)))))
+         message: >-
+           Namespace provider annotations must be listed in
+           secrets.cloudsync.devopsplaybook.io/allowed-sources
+   ```
+
+3. **Set a per-namespace source allow-list.** Add
+   `secrets.cloudsync.devopsplaybook.io/allowed-sources` to each namespace
+   (trusted users only) listing the providers it may use, for example
+   `alibaba-kms,restic`. The controller then refuses to copy a secret from any
+   provider not on the list. See
+   [Per-namespace source allow-list](#per-namespace-source-allow-list) for the
+   exact syntax and semantics.
+4. **Run one controller instance per trust boundary and scope cloud
    credentials narrowly.** Do not share account-wide credentials between teams
    that must not see each other's secrets; give each instance its own
    `ANNOTATION_PREFIX` (the instance id is derived from it) and its own
    credentials.
-4. **Keep the HTTP API private.** `API_HOST` defaults to `127.0.0.1`. Binding to
+5. **Keep the HTTP API private.** `API_HOST` defaults to `127.0.0.1`. Binding to
    any other address requires `API_AUTH_TOKEN` (env-only) or startup fails. Even
    with a token, never expose `POST /api/sync` — or `GET /api/status`, which
    reveals run metadata — outside the cluster; restrict the port with a
    NetworkPolicy (see [API Endpoints](#api-endpoints)).
-5. **Review the ClusterRole.** Orphan cleanup requires list access to Secrets
+6. **Review the ClusterRole.** Orphan cleanup requires list access to Secrets
    across namespaces; restrict it if that risk outweighs the benefit.
 
-### Future: annotation allow-list (not implemented)
+### Per-namespace source allow-list
 
-A future version could add an explicit per-namespace allow-list, for example an
-annotation such as `secrets.cloudsync.devopsplaybook.io/allowed-sources` that
-the controller enforces before copying a secret, together with a policy that
-rejects names outside the list. This is a design sketch only: today the
-controller has no allow-list and isolation relies on the controls above.
+A namespace may restrict which providers the controller may use for it with the
+reserved annotation:
+
+```yaml
+metadata:
+  annotations:
+    secrets.cloudsync.devopsplaybook.io/allowed-sources: "alibaba-kms,restic"
+```
+
+- **Key**: `<ANNOTATION_PREFIX>/allowed-sources`, following the configured
+  prefix like every other sync annotation (default
+  `secrets.cloudsync.devopsplaybook.io/allowed-sources`). The name
+  `allowed-sources` is **reserved**: it is never treated as a provider.
+- **Value**: a comma-separated list of provider/source suffixes (`alibaba-kms`,
+  `aws-secretsmanager`, `restic`). Entries may also be written as full keys
+  (`secrets.cloudsync.devopsplaybook.io/alibaba-kms`); the `<prefix>/` is
+  stripped. Entries are trimmed, empty entries dropped and duplicates removed.
+  Matching is exact and case-sensitive. There is no wildcard.
+- **Absent = unrestricted** (backward compatible). **Present but empty =
+  deny every source** in that namespace (fail closed).
+- **Enforcement**: the allow-list is checked in the sync cycle, before the
+  provider lookup, before any fetch and before any Kubernetes write. A provider
+  annotation not on the list is rejected: one error is logged naming the
+  namespace, provider and allowed list, the namespace is marked failed, and the
+  provider is reported in `disallowedProviders` (job mode exits non-zero and
+  `GET /api/status` reports it).
+- **Unknown entries** in the list that match no registered provider only log a
+  warning naming the namespace and entry; they do not fail the namespace on
+  their own.
+- **Existing Secrets are never deleted because a source became disallowed.**
+  Orphan cleanup keeps building its expected set from every annotation, so
+  tightening the allow-list stops new copies from happening without removing
+  Secrets already synced.
+- **Changes apply on the next cycle**, like every annotation change (the
+  namespace list is read once per cycle).
+
+### Annotation allow-list trust boundary
+
+The allow-list is a *guardrail against mistakes and narrower credentials*, not a
+replacement for the access controls above: a trusted user who can edit the
+annotation can also widen the list. Combine it with the RBAC role, the
+`ValidatingAdmissionPolicy` and narrowly scoped credentials.
 
 ## How It Works
 
@@ -149,6 +242,7 @@ metadata:
     secrets.cloudsync.devopsplaybook.io/alibaba-kms: "my-app-database,my-app-api-config"
     secrets.cloudsync.devopsplaybook.io/aws-secretsmanager: "prod/my-app/database,prod/my-app/api-keys"
     secrets.cloudsync.devopsplaybook.io/restic: "shared-certificates"
+    secrets.cloudsync.devopsplaybook.io/allowed-sources: "alibaba-kms,aws-secretsmanager,restic"
 ```
 
 This will sync:
@@ -156,6 +250,11 @@ This will sync:
 - `my-app-database` and `my-app-api-config` from **Alibaba KMS**
 - `prod/my-app/database` and `prod/my-app/api-keys` from **AWS Secrets Manager**
 - `shared-certificates` from **Restic**
+
+The optional `allowed-sources` line is the reserved per-namespace allow-list
+(see [Per-namespace source allow-list](#per-namespace-source-allow-list)); it is
+not a provider and lists which providers this namespace may use. Leave it out
+to keep the namespace unrestricted.
 
 All fetched secrets become Kubernetes Secret resources in the `my-app` namespace, each prefixed with the configured `SECRET_NAME_PREFIX` (default: `cloudsync-`).
 
@@ -287,6 +386,31 @@ A Kubernetes Secret named `cloudsync-myapplication` is created with each JSON ke
 | Restic              | `restic`             | Supported |
 
 The architecture is designed to be extensible. Additional providers can be added by implementing the `SecretSource` interface.
+
+### Alibaba KMS credentials
+
+`ALIBABA_KMS_REGION` is the only required setting to enable the source. Credentials are resolved in this order:
+
+1. **Static keys**: when both `ALIBABA_KMS_ACCESS_KEY_ID` and
+   `ALIBABA_KMS_ACCESS_KEY_SECRET` are set they are used directly. Add
+   `ALIBABA_KMS_SECURITY_TOKEN` to authenticate with an STS token instead of a
+   long-lived key pair. Static keys take precedence over the default chain.
+2. **Default credential chain**: when the static pair is absent, the Alibaba SDK
+   resolves credentials from its default chain, matching the AWS behaviour:
+   - environment variables `ALIBABA_CLOUD_ACCESS_KEY_ID`,
+     `ALIBABA_CLOUD_ACCESS_KEY_SECRET`, `ALIBABA_CLOUD_SECURITY_TOKEN` (STS);
+   - RRSA/OIDC: `ALIBABA_CLOUD_ROLE_ARN`,
+     `ALIBABA_CLOUD_OIDC_PROVIDER_ARN`, `ALIBABA_CLOUD_OIDC_TOKEN_FILE` (and
+     optional `ALIBABA_CLOUD_ROLE_SESSION_NAME`);
+   - an ECS instance RAM role (`ALIBABA_CLOUD_ECS_METADATA`);
+   - a credentials URI (`ALIBABA_CLOUD_CREDENTIALS_URI`).
+
+Only one of the pair set is treated as an incomplete configuration: the service
+logs a value-free warning, ignores the partial pair and uses the default chain.
+A security token without the key pair is ignored with a warning. **Role/STS
+credentials (ECS RAM role or RRSA/OIDC) are recommended over static keys** so
+no long-lived secret has to be stored. Credentials are read at startup
+(restart-only).
 
 ### Restic Provider
 
@@ -464,9 +588,10 @@ Configuration can be set via `config.json` or environment variables:
 | `K8S_RETRY_MAX_ATTEMPTS`               | `3`                                   | Attempts for idempotent Kubernetes calls     |
 | `AWS_SECRETSMANAGER_CONNECT_TIMEOUT_MS`| `10000`                               | AWS SDK connect timeout                      |
 | `AWS_SECRETSMANAGER_REQUEST_TIMEOUT_MS`| `30000`                               | AWS SDK request timeout                      |
-| `ALIBABA_KMS_REGION`                   |                                       | Alibaba Cloud region                         |
-| `ALIBABA_KMS_ACCESS_KEY_ID`            |                                       | Alibaba Cloud access key ID                  |
-| `ALIBABA_KMS_ACCESS_KEY_SECRET`        |                                       | Alibaba Cloud access key secret              |
+| `ALIBABA_KMS_REGION`                   |                                       | Alibaba Cloud region (enables Alibaba KMS)   |
+| `ALIBABA_KMS_ACCESS_KEY_ID`            |                                       | Alibaba access key ID (optional, role/STS preferred) |
+| `ALIBABA_KMS_ACCESS_KEY_SECRET`        |                                       | Alibaba access key secret (optional)         |
+| `ALIBABA_KMS_SECURITY_TOKEN`           |                                       | STS token for the static key pair (optional, restart-only) |
 | `AWS_SECRETSMANAGER_REGION`            |                                       | AWS region (enables AWS Secrets Manager)     |
 | `AWS_SECRETSMANAGER_ACCESS_KEY_ID`     |                                       | AWS access key ID (optional, IRSA preferred) |
 | `AWS_SECRETSMANAGER_SECRET_ACCESS_KEY` |                                       | AWS secret access key (optional)             |
@@ -518,8 +643,10 @@ snapshots the configuration when it begins.
 
 Restart-only settings (`JOB_MODE`, `ANNOTATION_PREFIX`, `SECRET_NAME_PREFIX`,
 `API_HOST`, `API_PORT`, `API_AUTH_TOKEN`, `K8S_REQUEST_TIMEOUT_MS`,
-`K8S_RETRY_MAX_ATTEMPTS`, cloud regions, credentials and HTTP timeouts,
-`LOG_LEVEL` and all `OPENTELEMETRY_*` keys) are read once at startup. When a
+`K8S_RETRY_MAX_ATTEMPTS`, cloud regions, credentials (including
+`ALIBABA_KMS_ACCESS_KEY_ID`, `ALIBABA_KMS_ACCESS_KEY_SECRET` and
+`ALIBABA_KMS_SECURITY_TOKEN`) and HTTP timeouts, `LOG_LEVEL` and all
+`OPENTELEMETRY_*` keys) are read once at startup. When a
 reload changes one of them, the service logs a warning naming the key and
 asking for a restart; values are never logged. `API_AUTH_TOKEN` is read from the
 environment only: a value in `config.json` is ignored with a warning so the
@@ -681,7 +808,7 @@ a hot reload, or a failed configuration reload). It also reports the last sync:
 {
   "status": "ok",
   "service": "kubernetes-secrets-cloud-sync",
-  "version": "0.18.0",
+  "version": "0.19.0",
   "mode": "deployment",
   "running": true,
   "uptimeSeconds": 12,
@@ -702,6 +829,7 @@ a hot reload, or a failed configuration reload). It also reports the last sync:
       "errors": 0,
       "failedNamespaces": [],
       "namespaceListSucceeded": true,
+      "disallowedProviders": [],
       "durationMs": 2000
     }
   }
@@ -711,8 +839,11 @@ a hot reload, or a failed configuration reload). It also reports the last sync:
 `sync.lastResult.secrets` counts the unique `(provider, secret)` pairs
 *scheduled* for fetch this cycle and is the denominator of `succeededSecrets`.
 `requestedSecrets` counts every pair referenced by annotations, and
-`skippedSecrets` the requested pairs that were never scheduled (unknown or
-unavailable provider, over-limit annotation, or a name collision).
+`skippedSecrets` the requested pairs that were never scheduled (unknown,
+unavailable or disallowed provider, over-limit annotation, or a name
+collision). `disallowedProviders` lists the providers that annotations
+referenced but the namespace's
+[allow-list](#per-namespace-source-allow-list) rejected.
 
 `sync.lastOutcome` is `success` for a clean run, `partial` when some operations
 failed but data was synced, and `failure` when the namespace listing failed or
@@ -891,7 +1022,7 @@ spec:
           restartPolicy: Never
 ```
 
-> **Note:** Environment variables from `envFrom.secretRef` can hold cloud credentials (e.g. `AWS_SECRETSMANAGER_ACCESS_KEY_ID`, `ALIBABA_KMS_ACCESS_KEY_SECRET`) and other sensitive configuration. For AWS, IRSA (IAM Roles for Service Accounts) is the recommended alternative.
+> **Note:** Environment variables from `envFrom.secretRef` can hold cloud credentials (e.g. `AWS_SECRETSMANAGER_ACCESS_KEY_ID`, `ALIBABA_KMS_ACCESS_KEY_SECRET`) and other sensitive configuration. For AWS, IRSA (IAM Roles for Service Accounts) is the recommended alternative. For Alibaba Cloud, prefer an ECS RAM role or RRSA/OIDC (see [Alibaba KMS credentials](#alibaba-kms-credentials)) so no static key has to be stored.
 
 #### `kustomization.yaml` (optional)
 
@@ -989,6 +1120,26 @@ spec:
 Keep the loopback default and use `exec` probes (or the image `HEALTHCHECK`)
 when no Service or remote trigger is needed. Never publish this Deployment
 through an Ingress or a LoadBalancer Service.
+
+### Upgrade notes (0.19.0)
+
+- **Per-namespace source allow-list (opt-in).** Namespaces may set
+  `secrets.cloudsync.devopsplaybook.io/allowed-sources` to restrict which
+  providers the controller may use for them. Namespaces without the annotation
+  behave exactly as before. `allowed-sources` is now a **reserved** annotation
+  name and is never treated as a provider. See
+  [Per-namespace source allow-list](#per-namespace-source-allow-list).
+- **Alibaba KMS availability is region-only.** The static access key pair is
+  now optional: when it is absent (or incomplete) the source authenticates
+  through the Alibaba SDK default credential chain (env/STS, ECS RAM role,
+  RRSA/OIDC, credentials URI). A namespace annotated for `alibaba-kms` with a
+  region but unresolvable credentials now fails at fetch time instead of being
+  pre-skipped. The static-key path (optionally with the new
+  `ALIBABA_KMS_SECURITY_TOKEN`) keeps working unchanged; an incomplete pair
+  logs a warning and falls back to the default chain.
+- **No custom metric added.** The allow-list and credential changes surface only
+  through logs, the existing result fields (`disallowedProviders`) and span
+  attributes.
 
 ### Upgrade notes (0.15.0)
 
