@@ -808,7 +808,7 @@ a hot reload, or a failed configuration reload). It also reports the last sync:
 {
   "status": "ok",
   "service": "kubernetes-secrets-cloud-sync",
-  "version": "0.19.0",
+  "version": "0.20.0",
   "mode": "deployment",
   "running": true,
   "uptimeSeconds": 12,
@@ -1121,6 +1121,13 @@ Keep the loopback default and use `exec` probes (or the image `HEALTHCHECK`)
 when no Service or remote trigger is needed. Never publish this Deployment
 through an Ingress or a LoadBalancer Service.
 
+### Upgrade notes (0.20.0)
+
+- **Documentation only.** README and AGENTS refreshed to the current release:
+  the `/api/status` example version, upgrade notes for 0.16.0–0.18.0, and the
+  dependency-audit expectation (0 known advisories). No configuration, API or
+  runtime behaviour changed; no custom metric added.
+
 ### Upgrade notes (0.19.0)
 
 - **Per-namespace source allow-list (opt-in).** Namespaces may set
@@ -1140,6 +1147,46 @@ through an Ingress or a LoadBalancer Service.
 - **No custom metric added.** The allow-list and credential changes surface only
   through logs, the existing result fields (`disallowedProviders`) and span
   attributes.
+
+### Upgrade notes (0.18.0)
+
+- **One immutable config snapshot per cycle.** A hot reload can no longer swap
+  the restic repository/credentials, limits or concurrency under a running
+  sync cycle; the new values apply uniformly on the next cycle (a manual
+  `POST /api/sync` is a cycle too).
+- **Result counts split.** `lastResult.secrets` now counts only scheduled
+  `(provider, secret)` pairs and remains the `succeededSecrets` denominator;
+  new `requestedSecrets` (every pair referenced by annotations) and
+  `skippedSecrets` (requested but never scheduled) were added. Job exit codes
+  and the API outcome now use `requestedSecrets`. Consumers that read `secrets`
+  as "requested" should switch to `requestedSecrets`.
+- **Reliability fixes.** A cycle deadline that fires during namespace listing is
+  reported once; the 409 re-read/update fallback is reused when a 404 recreate
+  loses the create race; provider retry backoff is abortable and its timer is
+  unref'd. No custom metric added.
+
+### Upgrade notes (0.17.0)
+
+- **Lower Kubernetes API load (behaviour unchanged).** The controller takes one
+  paginated, metadata-only cluster-wide LIST per cycle to seed the
+  ownership/change check and skips the per-Secret GET for already-managed
+  Secrets; unknown, foreign and legacy names are still read individually and
+  are never overwritten. Orphan deletion uses bounded concurrency. No custom
+  metric added.
+
+### Upgrade notes (0.16.1)
+
+- **Dependency and image refresh.** Direct npm dependencies moved to their
+  latest minor/patch versions (no majors), the `glob`/`minimatch` overrides
+  were bumped, and the `restic` CLI image moved to `restic/restic:0.20.0`
+  (re-pinned by digest; `snapshots --json` / `dump` behaviour unchanged). No
+  configuration or API changes.
+
+### Upgrade notes (0.16.0)
+
+- **CI workflow pin refreshed.** The pinned `common-utils` PR-verify and
+  merge-build reusable workflows were advanced to the layer-cache commit.
+  CI-only; no runtime change.
 
 ### Upgrade notes (0.15.0)
 
@@ -1164,9 +1211,9 @@ through an Ingress or a LoadBalancer Service.
   commit SHAs. Dependabot opens weekly update PRs for npm, Docker and GitHub
   Actions; see [Supply chain pinning](#supply-chain-pinning).
 - **Dev dependency advisories reduced.** npm `overrides` for `glob`/`minimatch`
-  drop `npm audit` from 19 advisories (1 low, 18 moderate) to 5 low, all the
-  unfixable dev-only `deepmerge@4.3.1` advisory. `npm audit --omit=dev` stays
-  clean and is the blocking CI gate.
+  dropped `npm audit` from 19 advisories (1 low, 18 moderate) to 5 low, all the
+  dev-only `deepmerge@4.3.1` advisory (since withdrawn, so the full audit now
+  reports 0). `npm audit --omit=dev` stays clean and is the blocking CI gate.
 
 ### Upgrade notes (0.14.0)
 
@@ -1265,13 +1312,12 @@ git ls-remote https://github.com/devopsplaybook-io/common-utils.git refs/heads/m
 ### Dependency security
 
 `npm audit --omit=dev` is the blocking CI gate and reports no vulnerabilities.
-The full audit (including devDependencies) reports 5 low advisories, all from
-`deepmerge@4.3.1` (GHSA-gcqx-w48m-w2h4), which is pulled in by the Jest
-coverage toolchain. 4.3.1 is the latest release and npm's only suggested fix is
-a breaking downgrade to Jest 29, so it stays; the advisories are dev-only and
-never ship in the image. The exact `glob`/`minimatch` overrides in
-`package.json` keep the rest of the Jest/SWC chain off the list — keep them
-exact when regenerating the lockfile.
+The full audit (including devDependencies) also reports **0 known advisories**:
+the former low `deepmerge@4.3.1` advisory (GHSA-gcqx-w48m-w2h4) pulled in by the
+Jest coverage toolchain has been withdrawn. Keep the exact `glob`/`minimatch`
+overrides in `package.json` when regenerating the lockfile — they keep the rest
+of the Jest/SWC chain clean — and re-fix anything new the audit reports rather
+than documenting it.
 
 ## Development
 

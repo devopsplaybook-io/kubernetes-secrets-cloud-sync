@@ -298,11 +298,12 @@ npm audit --omit=dev # production dependencies must be vulnerability-free
 ```
 
 All four must pass. Add tests for new code paths, especially new secret source
-implementations and sync logic changes. `npm audit` (including dev
-dependencies) is expected to report only the 5 low `deepmerge@4.3.1` advisories
-from the Jest coverage toolchain, which has no fixed release; anything else —
-especially a production advisory — must be fixed, not documented. The exact
-`glob`/`minimatch` `overrides` in `package.json` are what keep the rest of the
-Jest/SWC chain clean. CI also runs a pinned gitleaks scan (`secret-scan` job in
-`.github/workflows/pr-check.yml`) over the working tree; `.env`, `.env.*` and
-`*.env` files are git- and Docker-ignored and must never be committed.
+implementations and sync logic changes. The full `npm audit` (including dev
+dependencies) currently reports **0 known advisories** — the former low
+`deepmerge@4.3.1` advisory (GHSA-gcqx-w48m-w2h4) has since been withdrawn — so
+the expectation is 0: re-fix anything new, and fix (never document) any
+production advisory. The exact `glob`/`minimatch` `overrides` in `package.json`
+keep the rest of the Jest/SWC chain clean. CI also runs a pinned gitleaks scan
+(`secret-scan` job in `.github/workflows/pr-check.yml`) over the working tree;
+`.env`, `.env.*` and `*.env` files are git- and Docker-ignored and must never be
+committed.
