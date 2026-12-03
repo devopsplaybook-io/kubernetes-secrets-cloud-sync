@@ -365,6 +365,140 @@ describe("KubernetesClient", () => {
         _continue: "tok",
       });
     });
+
+    it("parses the reserved allowed-sources annotation without treating it as a provider", async () => {
+      mockListNamespace.mockResolvedValue({
+        items: [
+          {
+            metadata: {
+              name: "restricted",
+              annotations: {
+                "secrets.cloudsync.devopsplaybook.io/alibaba-kms": "secret-a",
+                "secrets.cloudsync.devopsplaybook.io/allowed-sources":
+                  "alibaba-kms,restic",
+              },
+            },
+          },
+        ],
+      });
+
+      const result = await client.getNamespaceSyncRequests();
+
+      expect(result).toHaveLength(1);
+      expect(result[0].annotations).toEqual([
+        { provider: "alibaba-kms", secretNames: ["secret-a"] },
+      ]);
+      expect(result[0].allowedSources).toEqual(["alibaba-kms", "restic"]);
+    });
+
+    it("trims, dedupes and normalizes full-key allow-list entries", async () => {
+      mockListNamespace.mockResolvedValue({
+        items: [
+          {
+            metadata: {
+              name: "restricted",
+              annotations: {
+                "secrets.cloudsync.devopsplaybook.io/restic": "secret-a",
+                "secrets.cloudsync.devopsplaybook.io/allowed-sources":
+                  " restic , secrets.cloudsync.devopsplaybook.io/restic,alibaba-kms,",
+              },
+            },
+          },
+        ],
+      });
+
+      const result = await client.getNamespaceSyncRequests();
+
+      expect(result[0].allowedSources).toEqual(["restic", "alibaba-kms"]);
+    });
+
+    it("returns an empty allow-list for an empty allowed-sources value", async () => {
+      mockListNamespace.mockResolvedValue({
+        items: [
+          {
+            metadata: {
+              name: "deny-all",
+              annotations: {
+                "secrets.cloudsync.devopsplaybook.io/alibaba-kms": "secret-a",
+                "secrets.cloudsync.devopsplaybook.io/allowed-sources": "",
+              },
+            },
+          },
+        ],
+      });
+
+      const result = await client.getNamespaceSyncRequests();
+
+      expect(result[0].allowedSources).toEqual([]);
+    });
+
+    it("omits allowedSources when the annotation is absent", async () => {
+      mockListNamespace.mockResolvedValue({
+        items: [
+          {
+            metadata: {
+              name: "unrestricted",
+              annotations: {
+                "secrets.cloudsync.devopsplaybook.io/alibaba-kms": "secret-a",
+              },
+            },
+          },
+        ],
+      });
+
+      const result = await client.getNamespaceSyncRequests();
+
+      expect(result[0]).not.toHaveProperty("allowedSources");
+    });
+
+    it("skips a namespace that only carries the allowed-sources annotation", async () => {
+      mockListNamespace.mockResolvedValue({
+        items: [
+          {
+            metadata: {
+              name: "no-providers",
+              annotations: {
+                "secrets.cloudsync.devopsplaybook.io/allowed-sources":
+                  "alibaba-kms",
+              },
+            },
+          },
+        ],
+      });
+
+      const result = await client.getNamespaceSyncRequests();
+
+      expect(result).toEqual([]);
+    });
+
+    it("moves the reserved allow-list key with a custom ANNOTATION_PREFIX", async () => {
+      const customConfig = new Config();
+      customConfig.ANNOTATION_PREFIX = "example.com/secrets";
+      const prefixedClient = new KubernetesClient(customConfig);
+
+      mockListNamespace.mockResolvedValue({
+        items: [
+          {
+            metadata: {
+              name: "prefixed",
+              annotations: {
+                "example.com/secrets/alibaba-kms": "secret-a",
+                "example.com/secrets/allowed-sources": "alibaba-kms",
+                "secrets.cloudsync.devopsplaybook.io/allowed-sources": "restic",
+              },
+            },
+          },
+        ],
+      });
+
+      const result = await prefixedClient.getNamespaceSyncRequests();
+
+      expect(result).toHaveLength(1);
+      expect(result[0].annotations).toEqual([
+        { provider: "alibaba-kms", secretNames: ["secret-a"] },
+      ]);
+      expect(result[0].allowedSources).toEqual(["alibaba-kms"]);
+    });
   });
 
   describe("upsertSecret", () => {

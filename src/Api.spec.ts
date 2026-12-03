@@ -31,6 +31,7 @@ function syncResult(overrides: Partial<SyncRunResult> = {}): SyncRunResult {
     namespaceListSucceeded: true,
     unknownProviders: [],
     unavailableProviders: [],
+    disallowedProviders: [],
     cleanupAborted: false,
     deadlineExceeded: false,
     durationMs: 5,

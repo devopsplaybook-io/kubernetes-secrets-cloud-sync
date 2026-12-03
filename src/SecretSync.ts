@@ -121,6 +121,7 @@ export class SecretSync {
     const failedNamespaces = new Set<string>();
     const unknownProviders = new Set<string>();
     const unavailableProviders = new Set<string>();
+    const disallowedProviders = new Set<string>();
 
     // One metadata-only LIST per cycle, shared by the write phase (to seed
     // ownership/change detection) and orphan cleanup. Cached only on success so
@@ -189,7 +190,33 @@ export class SecretSync {
       let referencesRequested = 0;
 
       for (const request of requests) {
+        const allowedSources = request.allowedSources;
+        if (allowedSources !== undefined) {
+          for (const entry of allowedSources) {
+            if (!this.sources.has(entry)) {
+              logger.warn(
+                `Allow-list in namespace ${request.namespace} names unknown source "${entry}"; it matches no registered provider`,
+              );
+            }
+          }
+        }
         for (const annotation of request.annotations) {
+          // Enforce the per-namespace allow-list before any provider lookup,
+          // fetch or Kubernetes write.
+          if (
+            allowedSources !== undefined &&
+            !allowedSources.includes(annotation.provider)
+          ) {
+            disallowedProviders.add(annotation.provider);
+            failedNamespaces.add(request.namespace);
+            errors++;
+            const allowList =
+              allowedSources.length > 0 ? allowedSources.join(",") : "none";
+            logger.error(
+              `Source provider ${annotation.provider} is not permitted in namespace ${request.namespace} (allowed-sources: ${allowList}); annotation skipped`,
+            );
+            continue;
+          }
           const source = this.sources.get(annotation.provider);
           if (!source) {
             unknownProviders.add(annotation.provider);
@@ -530,6 +557,7 @@ export class SecretSync {
       namespaceListSucceeded,
       unknownProviders: [...unknownProviders].sort(),
       unavailableProviders: [...unavailableProviders].sort(),
+      disallowedProviders: [...disallowedProviders].sort(),
       cleanupAborted,
       deadlineExceeded,
       durationMs,
@@ -557,6 +585,10 @@ export class SecretSync {
         "sync.unavailable_providers",
         result.unavailableProviders.join(","),
       );
+      rootSpan.setAttribute(
+        "sync.disallowed_providers",
+        result.disallowedProviders.join(","),
+      );
       rootSpan.setAttribute("sync.cleanup_aborted", result.cleanupAborted);
       rootSpan.setAttribute("sync.deadline_exceeded", result.deadlineExceeded);
       rootSpan.setAttribute("sync.duration_ms", result.durationMs);
@@ -575,9 +607,23 @@ export class SecretSync {
     OTelEndSpan(rootSpan, spanError);
 
     const deadlineNote = deadlineExceeded ? ", cycle deadline exceeded" : "";
+    const providerNoteParts: string[] = [];
+    if (unknownProviders.size > 0) {
+      providerNoteParts.push(`${unknownProviders.size} unknown provider(s)`);
+    }
+    if (unavailableProviders.size > 0) {
+      providerNoteParts.push(
+        `${unavailableProviders.size} unavailable provider(s)`,
+      );
+    }
+    if (disallowedProviders.size > 0) {
+      providerNoteParts.push(
+        `${disallowedProviders.size} disallowed provider(s)`,
+      );
+    }
     const providerNote =
-      unknownProviders.size + unavailableProviders.size > 0
-        ? `, ${unknownProviders.size} unknown provider(s), ${unavailableProviders.size} unavailable provider(s)`
+      providerNoteParts.length > 0
+        ? `, ${providerNoteParts.join(", ")}`
         : "";
     const cleanupNote = cleanupAborted
       ? ", orphan cleanup aborted (threshold exceeded)"
