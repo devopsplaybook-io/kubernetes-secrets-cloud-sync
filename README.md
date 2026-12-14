@@ -808,7 +808,7 @@ a hot reload, or a failed configuration reload). It also reports the last sync:
 {
   "status": "ok",
   "service": "kubernetes-secrets-cloud-sync",
-  "version": "0.20.0",
+  "version": "0.20.1",
   "mode": "deployment",
   "running": true,
   "uptimeSeconds": 12,
@@ -1120,6 +1120,29 @@ spec:
 Keep the loopback default and use `exec` probes (or the image `HEALTHCHECK`)
 when no Service or remote trigger is needed. Never publish this Deployment
 through an Ingress or a LoadBalancer Service.
+
+### Upgrade notes (0.20.1)
+
+- **Dependency and image refresh.** Every direct npm dependency moved to its
+  latest published version; no upstream major exists for any of them. The
+  largest jumps are the shared OpenTelemetry libraries
+  (`@devopsplaybook.io/otel-utils` 1.14.5 → 1.17.2 and
+  `@devopsplaybook.io/otel-utils-fastify` 1.11.4 → 1.14.2), which cross several
+  minors but stay semver-compatible and need no call-site change. The
+  `glob`/`minimatch` overrides were raised to 15.0.5 / 11.0.13 (`glob` major:
+  internal rewrite onto `path-scurry` 4 with iterators instead of streams;
+  Jest still discovers and runs the whole suite identically), the
+  `node:26-alpine` base image was re-pinned to the current digest, and
+  `restic/restic` 0.20.0 is still the latest release. The pinned `common-utils`
+  reusable workflows were advanced to `main`.
+- **Two upstream behaviour changes to be aware of.** `otel-utils` now throws at
+  configuration time when an OTLP collector header or bearer token contains
+  control characters (previously silently accepted), adds the
+  `telemetry.sdk.*` resource attributes, and makes `forceFlush` a no-op after
+  `shutdown()`. `otel-utils-fastify` matches the `rootApiPath` boundary against
+  the percent-decoded path, so encoded targets under `/api` are traced, and
+  throws with a non-4xx status are logged at error level with a stack.
+- No configuration, API or sync-logic change; no custom metric added.
 
 ### Upgrade notes (0.20.0)
 
