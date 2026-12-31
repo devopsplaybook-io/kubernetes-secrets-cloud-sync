@@ -38,7 +38,7 @@ ambient module declarations, so an incompatible SDK API fails `npm run build`.
 - **Runtime**: Node.js 26
 - **Build**: `tsc` compiles `src/` to `dist/` (build also type-checks spec files via `tsconfig.spec.json`)
 - **Dev mode**: `tsx watch ./src/App.ts`
-- **Tests**: Jest with `@swc/jest` transform (v8 coverage provider), spec files named `*.spec.ts` alongside source, run with `npm test`
+- **Tests**: Jest with `@swc/jest` transform (v8 coverage provider), spec files named `*.spec.ts` alongside source, run with `npm test`. The `.js` transform entry and `transformIgnorePatterns: ["/node_modules/(?!(cookie)/)"]` in `jest.config.js` exist because `light-my-request` pulls the ESM-only `cookie` 2 into `app.inject()`; removing them breaks the whole `Api.spec.ts` suite under the CommonJS runner
 - **Linting**: oxlint (recommended preset), run with `npm run lint`
 - **Config loading**: `config.json` values overridable via environment variables (env takes precedence)
 - **Secrets in logs**: Sensitive config values (access keys, passwords) must be logged as `********************`, never in plain text

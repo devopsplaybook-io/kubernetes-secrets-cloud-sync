@@ -9,7 +9,18 @@ module.exports = {
         },
       },
     ],
+    // light-my-request 6.8 requires cookie 2, which ships ESM-only; the suite
+    // runs as CommonJS, so that one package is transpiled instead of required.
+    "^.+\\.js$": [
+      "@swc/jest",
+      {
+        jsc: {
+          target: "es2020",
+        },
+      },
+    ],
   },
+  transformIgnorePatterns: ["/node_modules/(?!(cookie)/)"],
   coverageProvider: "v8",
   collectCoverageFrom: ["src/**/*.ts", "!src/**/*.d.ts"],
   coverageThreshold: {
