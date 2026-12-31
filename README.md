@@ -808,7 +808,7 @@ a hot reload, or a failed configuration reload). It also reports the last sync:
 {
   "status": "ok",
   "service": "kubernetes-secrets-cloud-sync",
-  "version": "0.20.1",
+  "version": "0.21.1",
   "mode": "deployment",
   "running": true,
   "uptimeSeconds": 12,
@@ -1120,6 +1120,36 @@ spec:
 Keep the loopback default and use `exec` probes (or the image `HEALTHCHECK`)
 when no Service or remote trigger is needed. Never publish this Deployment
 through an Ingress or a LoadBalancer Service.
+
+### Upgrade notes (0.21.1)
+
+- **Dependency and image refresh.** Every direct npm dependency moved to the
+  latest version published on the registry; no upstream major exists for any of
+  them (`node-cron` 5.0.1 is tagged on GitHub but has never been published to
+  npm, so 4.7.0 stays the installable head). The security-relevant move is
+  `fastify` 5.12.9 → 5.12.10, which fixes CVE-2026-154395 (HTTP/2 stream-reset
+  DoS, high). `@kubernetes/client-node` 2.0.3 drops the deprecated cloud-auth
+  plugins; the controller only calls `KubeConfig.loadFromDefault()` and runs
+  in-cluster on the service-account identity, so no call site changes.
+  `@devopsplaybook.io/otel-utils-fastify` 1.16.0 adds an **opt-in** `slowList`
+  deferred-tracing option and changes nothing by default; this service keeps
+  excluding `GET /api/status` from spans the way it did before.
+  `@devopsplaybook.io/otel-utils` 1.22.2 and `common-utils` 2.25.0 are
+  dependency-only and test-helper refreshes respectively. The `glob`/
+  `minimatch` overrides were raised to 15.0.20 / 11.0.31, `ws` to 8.23.4 and
+  `semver` to 7.8.6, so `npm audit` reports **0 vulnerabilities in both the
+  production and the full tree**. `node:26-alpine` was re-pinned from the
+  26.15.0 build to 26.15.1 (still the current LTS head; 27.x only exists as
+  alpha), and `restic/restic` 0.20.0 is still the latest release. The
+  `common-utils` reusable-workflow pins and `actions/checkout` (v7.0.1) were
+  left on their current refs.
+- **One Jest configuration migration was required.** `fastify`'s transitive
+  `light-my-request` 6.8 now requires `cookie` 2, which is ESM-only, and the
+  suite runs as CommonJS — `app.inject()` failed to load it and the whole
+  `src/Api.spec.ts` suite broke. `jest.config.js` now transpiles that one
+  package (`^.+\\.js$` through `@swc/jest`, with `transformIgnorePatterns`
+  limited to `cookie`) instead of pinning an older `cookie`. No production
+  code, API, configuration or sync behaviour changed.
 
 ### Upgrade notes (0.20.1)
 

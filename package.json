@@ -1,6 +1,6 @@
 {
   "name": "kubernetes-secrets-cloud-sync",
-  "version": "0.21.0",
+  "version": "0.21.1",
   "author": "",
   "license": "MIT",
   "engines": {
@@ -20,32 +20,32 @@
     "@alicloud/kms20160120": "^3.3.2",
     "@alicloud/openapi-client": "^0.4.15",
     "@alicloud/tea-util": "^1.4.11",
-    "@aws-sdk/client-secrets-manager": "^3.1190.0",
-    "@devopsplaybook.io/otel-utils": "^1.22.0",
-    "@devopsplaybook.io/otel-utils-fastify": "^1.15.0",
-    "@kubernetes/client-node": "^2.0.2",
+    "@aws-sdk/client-secrets-manager": "^3.1200.0",
+    "@devopsplaybook.io/otel-utils": "^1.22.2",
+    "@devopsplaybook.io/otel-utils-fastify": "^1.16.0",
+    "@kubernetes/client-node": "^2.0.3",
     "@opentelemetry/api": "^1.10.0",
-    "@smithy/node-http-handler": "^4.14.2",
-    "fastify": "^5.12.9",
+    "@smithy/node-http-handler": "^4.14.3",
+    "fastify": "^5.12.10",
     "fs-extra": "^11.4.1",
-    "node-cron": "^4.6.0"
+    "node-cron": "^4.7.0"
   },
   "devDependencies": {
-    "@opentelemetry/context-async-hooks": "^3.1.2",
-    "@opentelemetry/sdk-logs": "^3.1.2",
-    "@swc/core": "^1.16.30",
+    "@opentelemetry/context-async-hooks": "^3.2.0",
+    "@opentelemetry/sdk-logs": "^3.2.0",
+    "@swc/core": "^1.16.32",
     "@swc/jest": "^0.2.39",
     "@types/fs-extra": "^11.0.4",
     "@types/jest": "^30.0.0",
     "@types/node": "^26.6.12",
     "jest": "^30.5.2",
-    "oxlint": "^1.98.0",
-    "tsx": "^4.23.16",
-    "typescript": "^7.0.2",
-    "@devopsplaybook.io/common-utils": "^2.24.0"
+    "oxlint": "^1.100.0",
+    "tsx": "^4.23.18",
+    "typescript": "^7.1.2",
+    "@devopsplaybook.io/common-utils": "^2.25.0"
   },
   "overrides": {
-    "glob": "15.0.5",
-    "minimatch": "11.0.13"
+    "glob": "15.0.20",
+    "minimatch": "11.0.31"
   }
 }
