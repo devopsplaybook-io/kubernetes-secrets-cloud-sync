@@ -457,6 +457,18 @@ describe("createApiServer", () => {
     expect(body.sync.lastResult).toBeNull();
   });
 
+  it("truncates a long failed-run error message", async () => {
+    const { status } = build();
+
+    const longMessage = "x".repeat(400);
+    status.markRunFailed(new Error(longMessage));
+
+    const lastError = (await getStatus()).json().sync.lastError as string;
+    expect(lastError).toHaveLength(256);
+    expect(lastError.endsWith("...")).toBe(true);
+    expect(lastError).toBe(`${"x".repeat(253)}...`);
+  });
+
   it("returns 503 and the issues when the configuration is invalid", async () => {
     const { status } = build();
 
@@ -559,7 +571,9 @@ describe("createApiServer", () => {
   it("hides internal error details behind a generic 500", async () => {
     build();
     app!.get("/api/__boom", async () => {
-      throw new Error("internal detail");
+      throw Object.assign(new Error("internal detail"), {
+        code: "SQLITE_READONLY",
+      });
     });
 
     const response = await app!.inject({ method: "GET", url: "/api/__boom" });
@@ -570,5 +584,6 @@ describe("createApiServer", () => {
       message: "Internal Server Error",
     });
     expect(response.payload).not.toContain("internal detail");
+    expect(response.payload).not.toContain("SQLITE_READONLY");
   });
 });

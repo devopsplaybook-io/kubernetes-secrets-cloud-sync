@@ -799,6 +799,19 @@ sync starts. Only `localhost`, `::1`, `[::1]`, `0:0:0:0:0:0:0:1` and
   in-process, which matches the single-replica requirement; it is not a
   distributed rate limiter.
 
+Unhandled errors (thrown route errors, validation failures, Fastify plugin
+errors) return `{"status":"error","message":"<message>"}` with the error's 4xx
+status code, or `500` with the generic `"Internal Server Error"` message;
+internal 5xx details are never sent to clients and stay in the server logs.
+This local handler is a deliberate divergence from
+`FastifyErrorHandlerRegister` in `@devopsplaybook.io/common-utils` (which stays
+a devDependency): the shared helper returns a different
+`{statusCode, error, message, code?}` body, and promoting `common-utils` to a
+runtime dependency would pull its native `better-sqlite3` dependency into the
+production image, where `npm ci --omit=dev` has no build toolchain and the
+build fails. The explicit endpoints above keep their own response bodies
+(401, 409, 429, 202, and the `GET /api/status` 200/503 snapshot).
+
 The safest pattern is to keep the loopback default and never expose the port:
 reach the API through `kubectl exec`/`kubectl port-forward` when needed. If a
 Service or remote caller is required, bind `0.0.0.0`, provide a token and
@@ -845,7 +858,7 @@ a hot reload, or a failed configuration reload). It also reports the last sync:
 {
   "status": "ok",
   "service": "kubernetes-secrets-cloud-sync",
-  "version": "0.22.0",
+  "version": "0.24.0",
   "mode": "deployment",
   "running": true,
   "uptimeSeconds": 12,
@@ -866,7 +879,11 @@ a hot reload, or a failed configuration reload). It also reports the last sync:
       "errors": 0,
       "failedNamespaces": [],
       "namespaceListSucceeded": true,
+      "unknownProviders": [],
+      "unavailableProviders": [],
       "disallowedProviders": [],
+      "cleanupAborted": false,
+      "deadlineExceeded": false,
       "durationMs": 2000
     }
   }
@@ -878,13 +895,18 @@ a hot reload, or a failed configuration reload). It also reports the last sync:
 `requestedSecrets` counts every pair referenced by annotations, and
 `skippedSecrets` the requested pairs that were never scheduled (unknown,
 unavailable or disallowed provider, over-limit annotation, or a name
-collision). `disallowedProviders` lists the providers that annotations
-referenced but the namespace's
-[allow-list](#per-namespace-source-allow-list) rejected.
+collision). `unknownProviders` lists providers with no registered source,
+`unavailableProviders` registered providers whose `isAvailable()` returned
+false, and `disallowedProviders` providers that annotations referenced but the
+namespace's [allow-list](#per-namespace-source-allow-list) rejected.
+`cleanupAborted` is true when orphan cleanup stopped early (deletion threshold
+or cycle deadline), and `deadlineExceeded` is true when the cycle deadline
+aborted the run.
 
 `sync.lastOutcome` is `success` for a clean run, `partial` when some operations
 failed but data was synced, and `failure` when the namespace listing failed or
-nothing requested could be fetched. `sync.inFlight` and the last-run fields are
+nothing requested could be fetched. `sync.lastError` is the failed run's error
+message, truncated to 256 characters. `sync.inFlight` and the last-run fields are
 informational: a failed sync does **not** change the status code, so a cloud
 outage never causes a pod restart. The state is in-memory and resets when the
 process restarts. Requests are traced, except `GET /api/status` itself (probe
@@ -1157,6 +1179,27 @@ spec:
 Keep the loopback default and use `exec` probes (or the image `HEALTHCHECK`)
 when no Service or remote trigger is needed. Never publish this Deployment
 through an Ingress or a LoadBalancer Service.
+
+### Upgrade notes (0.24.0)
+
+- **Fastify error handler divergence documented (not adopted).** Adopting
+  `FastifyErrorHandlerRegister` from `@devopsplaybook.io/common-utils` was
+  evaluated and rejected: it would change the documented
+  `{"status":"error","message"}` body to
+  `{"statusCode","error","message","code"?}` and promoting `common-utils` to a
+  runtime dependency pulls its native `better-sqlite3` dependency into the
+  Alpine `prod-deps` image stage, where `npm ci --omit=dev` has no build
+  toolchain and fails. The local handler stays, keeps 5xx responses free of
+  internal messages, and the divergence is documented in `src/Api.ts`,
+  `AGENTS.md` and the API section of this README. No dependency or runtime
+  behaviour change.
+- **`/api/status` documentation alignment.** The README example now includes
+  the `unknownProviders`, `unavailableProviders`, `cleanupAborted` and
+  `deadlineExceeded` fields returned by `SyncRunResult`, and the
+  `skippedSecrets` comment in `src/types.ts` mentions the disallowed-provider
+  reason.
+- **Bounded `lastError`.** `GET /api/status` truncates `sync.lastError` to 256
+  characters (longer messages end with `...`); short messages are unchanged.
 
 ### Upgrade notes (0.22.0)
 

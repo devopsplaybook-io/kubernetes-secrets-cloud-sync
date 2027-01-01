@@ -44,7 +44,7 @@ export interface SyncRunResult {
   secrets: number;
   /** Unique (provider, secret) pairs referenced by annotations, scheduled or not */
   requestedSecrets: number;
-  /** Requested pairs never scheduled (unknown/unavailable provider, over-limit annotation, or name collision) */
+  /** Requested pairs never scheduled (unknown/unavailable/disallowed provider, over-limit annotation, or name collision) */
   skippedSecrets: number;
   /** Unique (provider, secret) pairs fetched successfully */
   succeededSecrets: number;

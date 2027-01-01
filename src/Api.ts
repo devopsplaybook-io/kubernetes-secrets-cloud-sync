@@ -9,6 +9,8 @@ import { SyncRunResult } from "./types";
 
 export type SyncOutcome = "success" | "partial" | "failure";
 
+const MAX_LAST_ERROR_LENGTH = 256;
+
 export interface SyncStatusSnapshot {
   status: "ok" | "degraded";
   uptimeSeconds: number;
@@ -144,7 +146,11 @@ export class SyncStatus {
   markRunFailed(error: unknown): void {
     this.lastEnd = new Date().toISOString();
     this.lastOutcome = "failure";
-    this.lastError = toError(error).message;
+    const message = toError(error).message;
+    this.lastError =
+      message.length > MAX_LAST_ERROR_LENGTH
+        ? `${message.slice(0, MAX_LAST_ERROR_LENGTH - 3)}...`
+        : message;
     this.lastResult = null;
   }
 
@@ -276,8 +282,12 @@ export function createApiServer(
     },
   );
 
-  // Never return internal error messages to HTTP clients: the OTel plugin has
-  // already logged the error with trace context.
+  // Deliberately local instead of FastifyErrorHandlerRegister from
+  // @devopsplaybook.io/common-utils (devDependency only): adopting it would
+  // pull that package's native better-sqlite3 dependency into the production
+  // image, where `npm ci --omit=dev` runs without a build toolchain, and it
+  // would change the documented `{status, message}` error body. Internal 5xx
+  // messages are still hidden; the OTel plugin logs errors with trace context.
   app.setErrorHandler<FastifyError>((error, _request, reply) => {
     const statusCode =
       typeof error.statusCode === "number" &&
