@@ -10,6 +10,8 @@ const logger = OTelLogger().createModuleLogger("restic-source");
 
 /** Secret names and RESTIC_PATH segments must match this pattern. */
 export const RESTIC_NAME_PATTERN = /^[A-Za-z0-9._/-]+$/;
+/** Restic snapshot ids read from `restic snapshots --json` (full or short). */
+export const RESTIC_SNAPSHOT_ID_PATTERN = /^[0-9a-f]{8,64}$/;
 const RETRY_BASE_DELAY_MS = 500;
 const DEFAULT_TIMEOUT_SECONDS = 120;
 const DEFAULT_RETRIES = 2;
@@ -181,10 +183,12 @@ export class ResticSource extends BaseSecretSource {
         (candidate): candidate is ResticSnapshot & { id: string } =>
           !!candidate &&
           typeof candidate.id === "string" &&
-          candidate.id.length > 0,
+          RESTIC_SNAPSHOT_ID_PATTERN.test(candidate.id),
       );
       if (usable.length === 0) {
-        throw new Error("restic snapshots returned no usable snapshot id");
+        throw new Error(
+          "restic snapshots returned no usable snapshot id (expected 8-64 lowercase hex characters)",
+        );
       }
 
       let newest = usable[0];
@@ -259,13 +263,22 @@ export class ResticSource extends BaseSecretSource {
     const relative = subPath ? `${subPath}/${secretName}` : secretName;
     this.validateRelativePath(relative, "restic secret path");
     const includePattern = `/${relative}.json`;
+    const snapshotId = this.snapshotId ?? "latest";
+    if (
+      snapshotId !== "latest" &&
+      !RESTIC_SNAPSHOT_ID_PATTERN.test(snapshotId)
+    ) {
+      throw new Error(
+        `Invalid restic snapshot id "${snapshotId}": expected 8-64 lowercase hex characters`,
+      );
+    }
 
     logger.info(
-      `Fetching secret ${secretName} from restic snapshot ${this.snapshotId ?? "latest"} (dump: ${includePattern})`,
+      `Fetching secret ${secretName} from restic snapshot ${snapshotId} (dump: ${includePattern})`,
     );
 
     const stdout = await this.runRestic(
-      ["dump", this.snapshotId ?? "latest", includePattern],
+      ["dump", snapshotId, includePattern],
       options?.signal,
     );
 

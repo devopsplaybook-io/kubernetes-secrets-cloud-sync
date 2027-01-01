@@ -1,4 +1,4 @@
-import { Config, parseBoundedInt } from "./Config";
+import { Config, parseBoundedInt, validateAnnotationPrefix } from "./Config";
 
 // Mock fs-extra module
 const mockReadJsonSync = jest.fn();
@@ -584,6 +584,248 @@ describe("Config", () => {
         ),
       ).toBe(true);
       expect(logs.some((line) => line.includes("user:secret"))).toBe(false);
+    });
+    it("restores declared defaults when keys are removed from config.json", async () => {
+      mockReadJson.mockResolvedValue({
+        DELETE_ORPHANED_SECRETS: true,
+        RESTIC_PATH: "secrets",
+        SYNC_FETCH_CONCURRENCY: 10,
+        RESTIC_HOST: "host",
+        OPENTELEMETRY_COLLECTOR_AWS: true,
+      });
+      const config = new Config();
+      await config.reload();
+      expect(config.DELETE_ORPHANED_SECRETS).toBe(true);
+      expect(config.RESTIC_PATH).toBe("secrets");
+      expect(config.SYNC_FETCH_CONCURRENCY).toBe(10);
+      expect(config.RESTIC_HOST).toBe("host");
+      expect(config.OPENTELEMETRY_COLLECTOR_AWS).toBe(true);
+
+      mockReadJson.mockResolvedValue({});
+      await config.reload();
+      expect(config.DELETE_ORPHANED_SECRETS).toBe(false);
+      expect(config.RESTIC_PATH).toBe("");
+      expect(config.SYNC_FETCH_CONCURRENCY).toBe(4);
+      expect(config.RESTIC_HOST).toBe("");
+      expect(config.OPENTELEMETRY_COLLECTOR_AWS).toBe(false);
+    });
+
+    it("clears removed credentials and never logs the old values", async () => {
+      const secrets = {
+        RESTIC_REPOSITORY: "s3:https://user:repo-pass-PLACEHOLDER@example.com/repo",
+        RESTIC_PASSWORD: "restic-password-PLACEHOLDER",
+        RESTIC_OPTIONS: "--sftp.password=restic-option-PLACEHOLDER",
+        ALIBABA_KMS_ACCESS_KEY_ID: "alibaba-key-id-PLACEHOLDER",
+        ALIBABA_KMS_ACCESS_KEY_SECRET: "alibaba-key-secret-PLACEHOLDER",
+        ALIBABA_KMS_SECURITY_TOKEN: "alibaba-security-token-PLACEHOLDER",
+        AWS_SECRETSMANAGER_ACCESS_KEY_ID: "aws-key-id-PLACEHOLDER",
+        AWS_SECRETSMANAGER_SECRET_ACCESS_KEY: "aws-secret-access-PLACEHOLDER",
+      };
+      mockReadJson.mockResolvedValue(secrets);
+      const config = new Config();
+      await config.reload();
+
+      mockReadJson.mockResolvedValue({});
+      const capture = captureConsole();
+      try {
+        await config.reload();
+      } finally {
+        capture.restore();
+      }
+
+      for (const field of Object.keys(secrets)) {
+        expect((config as unknown as Record<string, unknown>)[field]).toBe("");
+      }
+      for (const value of Object.values(secrets)) {
+        expect(capture.text()).not.toContain(value);
+      }
+      expect(capture.text()).toContain(
+        "RESTIC_REPOSITORY: ******************** (from defaults)",
+      );
+      expect(capture.text()).toContain(
+        "RESTIC_PASSWORD: ******************** (from defaults)",
+      );
+      expect(capture.text()).toContain(
+        "ALIBABA_KMS_SECURITY_TOKEN: ******************** (from defaults)",
+      );
+    });
+
+    it("recomputes values from env > config > defaults across reloads", async () => {
+      process.env.LOG_LEVEL = "error";
+      process.env.DELETE_ORPHANED_SECRETS = "true";
+      process.env.SYNC_FETCH_CONCURRENCY = "12";
+      mockReadJson.mockResolvedValue({
+        LOG_LEVEL: "debug",
+        DELETE_ORPHANED_SECRETS: false,
+        SYNC_FETCH_CONCURRENCY: 8,
+      });
+      const config = new Config();
+      await config.reload();
+      expect(config.LOG_LEVEL).toBe("error");
+      expect(config.DELETE_ORPHANED_SECRETS).toBe("true");
+      expect(config.SYNC_FETCH_CONCURRENCY).toBe(12);
+
+      delete process.env.LOG_LEVEL;
+      delete process.env.DELETE_ORPHANED_SECRETS;
+      delete process.env.SYNC_FETCH_CONCURRENCY;
+      await config.reload();
+      expect(config.LOG_LEVEL).toBe("debug");
+      expect(config.DELETE_ORPHANED_SECRETS).toBe(false);
+      expect(config.SYNC_FETCH_CONCURRENCY).toBe(8);
+
+      mockReadJson.mockResolvedValue({});
+      await config.reload();
+      expect(config.LOG_LEVEL).toBe("info");
+      expect(config.DELETE_ORPHANED_SECRETS).toBe(false);
+      expect(config.SYNC_FETCH_CONCURRENCY).toBe(4);
+    });
+
+    it("resets API_AUTH_TOKEN when removed from the environment", async () => {
+      process.env.API_AUTH_TOKEN = "env-token-PLACEHOLDER";
+      mockReadJson.mockResolvedValue({
+        API_AUTH_TOKEN: "config-token-PLACEHOLDER",
+      });
+      const config = new Config();
+      await config.reload();
+      expect(config.API_AUTH_TOKEN).toBe("env-token-PLACEHOLDER");
+
+      delete process.env.API_AUTH_TOKEN;
+      const capture = captureConsole();
+      try {
+        await config.reload();
+      } finally {
+        capture.restore();
+      }
+      expect(config.API_AUTH_TOKEN).toBe("");
+      expect(capture.text()).not.toContain("config-token-PLACEHOLDER");
+      expect(capture.text()).toContain(
+        "the config.json value is ignored",
+      );
+    });
+
+    it("restores the default API_HOST when removed and falls back on blank", async () => {
+      mockReadJson.mockResolvedValue({ API_HOST: "10.0.0.1" });
+      const config = new Config();
+      await config.reload();
+      expect(config.API_HOST).toBe("10.0.0.1");
+
+      mockReadJson.mockResolvedValue({ API_HOST: "   " });
+      await config.reload();
+      expect(config.API_HOST).toBe("127.0.0.1");
+
+      mockReadJson.mockResolvedValue({ API_HOST: "10.0.0.2" });
+      await config.reload();
+      expect(config.API_HOST).toBe("10.0.0.2");
+
+      mockReadJson.mockResolvedValue({});
+      await config.reload();
+      expect(config.API_HOST).toBe("127.0.0.1");
+    });
+
+    it("keeps the previous config when a reload is rejected", async () => {
+      mockReadJson.mockResolvedValue({
+        ANNOTATION_PREFIX: "valid.example.com",
+        DELETE_ORPHANED_SECRETS: true,
+      });
+      const config = new Config();
+      await config.reload();
+
+      mockReadJson.mockResolvedValue({
+        ANNOTATION_PREFIX: "/invalid",
+        DELETE_ORPHANED_SECRETS: false,
+      });
+      await expect(config.reload()).rejects.toThrow(/Invalid ANNOTATION_PREFIX/);
+      expect(config.ANNOTATION_PREFIX).toBe("valid.example.com");
+      expect(config.DELETE_ORPHANED_SECRETS).toBe(true);
+
+      mockReadJson.mockRejectedValueOnce(new Error("invalid JSON"));
+      await expect(config.reload()).rejects.toThrow("invalid JSON");
+      expect(config.ANNOTATION_PREFIX).toBe("valid.example.com");
+      expect(config.DELETE_ORPHANED_SECRETS).toBe(true);
+    });
+
+    describe("ANNOTATION_PREFIX validation", () => {
+      const invalidPrefixes = [
+        "",
+        "   ",
+        "/prefix",
+        "prefix/",
+        "a//b",
+        "UPPER.example.com",
+        "bad_prefix",
+        "foo bar",
+        "-leading",
+        "trailing-",
+        "a..b",
+        "a".repeat(64),
+        ["a".repeat(63), "b".repeat(63), "c".repeat(63), "d".repeat(63)].join(
+          ".",
+        ),
+      ];
+
+      it.each(invalidPrefixes)(
+        "rejects invalid ANNOTATION_PREFIX %p from config.json",
+        async (prefix) => {
+          mockReadJson.mockResolvedValue({ ANNOTATION_PREFIX: prefix });
+          const config = new Config();
+          await expect(config.reload()).rejects.toThrow(
+            /Invalid ANNOTATION_PREFIX/,
+          );
+        },
+      );
+
+      it("rejects a non-string ANNOTATION_PREFIX from config.json", async () => {
+        mockReadJson.mockResolvedValue({ ANNOTATION_PREFIX: 123 });
+        const config = new Config();
+        await expect(config.reload()).rejects.toThrow(
+          /Invalid ANNOTATION_PREFIX/,
+        );
+      });
+
+      it.each(invalidPrefixes)(
+        "rejects invalid ANNOTATION_PREFIX %p from the environment",
+        async (prefix) => {
+          process.env.ANNOTATION_PREFIX = prefix;
+          mockReadJson.mockResolvedValue({});
+          const config = new Config();
+          await expect(config.reload()).rejects.toThrow(
+            /Invalid ANNOTATION_PREFIX/,
+          );
+        },
+      );
+
+      it.each([
+        "secrets.cloudsync.devopsplaybook.io",
+        "example.com/secrets",
+        "my-prefix.example.com",
+      ])("accepts valid ANNOTATION_PREFIX %p from config.json", async (prefix) => {
+        mockReadJson.mockResolvedValue({ ANNOTATION_PREFIX: prefix });
+        const config = new Config();
+        await config.reload();
+        expect(config.ANNOTATION_PREFIX).toBe(prefix);
+      });
+
+      it("accepts a valid ANNOTATION_PREFIX from the environment", async () => {
+        process.env.ANNOTATION_PREFIX = "example.com/secrets";
+        mockReadJson.mockResolvedValue({
+          ANNOTATION_PREFIX: "secrets.cloudsync.devopsplaybook.io",
+        });
+        const config = new Config();
+        await config.reload();
+        expect(config.ANNOTATION_PREFIX).toBe("example.com/secrets");
+      });
+
+      it("validates ANNOTATION_PREFIX directly", () => {
+        expect(validateAnnotationPrefix("my-prefix.example.com")).toBe(
+          "my-prefix.example.com",
+        );
+        expect(() => validateAnnotationPrefix("")).toThrow(
+          "Invalid ANNOTATION_PREFIX",
+        );
+        expect(() => validateAnnotationPrefix(123)).toThrow(
+          "Invalid ANNOTATION_PREFIX",
+        );
+      });
     });
   });
 

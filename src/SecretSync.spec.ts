@@ -1685,6 +1685,55 @@ describe("SecretSync", () => {
       expect(result.durationMs).toBeGreaterThanOrEqual(0);
     });
 
+    it("marks every namespace referencing a failed fetch and leaves unrelated ones out", async () => {
+      mockGetNamespaceSyncRequests.mockResolvedValue([
+        {
+          namespace: "ns-a",
+          annotations: [
+            { provider: "alibaba-kms", secretNames: ["broken"] },
+          ],
+        },
+        {
+          namespace: "ns-b",
+          annotations: [
+            { provider: "alibaba-kms", secretNames: ["broken", "good"] },
+          ],
+        },
+        {
+          namespace: "ns-c",
+          annotations: [
+            { provider: "aws-secretsmanager", secretNames: ["other"] },
+          ],
+        },
+      ]);
+      mockSourceA.fetchSecret.mockImplementation(async (secretName: string) => {
+        if (secretName === "broken") {
+          throw new Error("fetch failed");
+        }
+        return {
+          provider: "alibaba-kms",
+          secretName,
+          data: { key: "value" },
+        };
+      });
+      mockSourceB.fetchSecret.mockResolvedValue({
+        provider: "aws-secretsmanager",
+        secretName: "other",
+        data: { key: "value" },
+      });
+
+      const sync = new SecretSync(
+        mockK8sClient as unknown as KubernetesClient,
+        [mockSourceA, mockSourceB],
+        createMockConfig() as Config,
+      );
+      const result = await sync.runSync();
+
+      expect([...result.failedNamespaces].sort()).toEqual(["ns-a", "ns-b"]);
+      expect(result.errors).toBe(1);
+      expect(result.succeededSecrets).toBe(2);
+    });
+
     it("counts a name collision as one error and marks the namespace", async () => {
       mockGetNamespaceSyncRequests.mockResolvedValue([
         {

@@ -449,6 +449,11 @@ only letters, digits, `.`, `_`, `-` and `/` are accepted, and leading/trailing
 slashes, empty segments and `..` segments are rejected (they could otherwise
 escape the expected path or turn into glob patterns).
 
+Snapshot ids read from `restic snapshots --json` are shape-validated
+(8-64 lowercase hex characters) before being passed to `restic dump`. Snapshots
+with an invalid id are ignored during selection, and the cycle fails with a
+clear error if no valid snapshot remains.
+
 Every restic invocation is bounded by `RESTIC_TIMEOUT_SECONDS` (default `120`).
 The process runs in its own process group, and the **whole group** is killed
 with `SIGKILL` on timeout or cycle abort, so helper processes started by restic
@@ -597,7 +602,7 @@ Configuration can be set via `config.json` or environment variables:
 | -------------------------------------- | ------------------------------------- | -------------------------------------------- |
 | `SYNC_CRON_SCHEDULE`                   | `*/5 * * * *`                         | Cron schedule for periodic sync              |
 | `JOB_MODE`                             | `false`                               | Run sync once on startup and exit            |
-| `ANNOTATION_PREFIX`                    | `secrets.cloudsync.devopsplaybook.io` | Annotation key prefix                        |
+| `ANNOTATION_PREFIX`                    | `secrets.cloudsync.devopsplaybook.io` | Annotation key prefix (lowercase DNS-label segments separated by `/` or `.`, no leading/trailing `/`; invalid fails startup) |
 | `SECRET_NAME_PREFIX`                   | `cloudsync-`                          | Prefix for created Kubernetes secret names   |
 | `DELETE_ORPHANED_SECRETS`              | `false`                               | Delete managed secrets no longer annotated   |
 | `ORPHAN_CLEANUP_DRY_RUN`               | `false`                               | Preview orphan deletions without deleting    |
@@ -659,6 +664,12 @@ Applied on the next cycle without a restart:
   `RESTIC_TIMEOUT_SECONDS`, `RESTIC_RETRIES`;
 - `API_SYNC_MIN_INTERVAL_SECONDS` (read per request, so the new cooldown
   applies to the next `POST /api/sync`).
+
+Each reload recomputes the effective configuration from the environment >
+`config.json` > declared defaults, so removing a key (and its environment
+variable) restores the field's default — including clearing removed
+credentials from memory on the next cycle. An invalid `ANNOTATION_PREFIX`
+rejects the reload (the previous configuration is kept) and makes startup fail.
 
 A sync cycle takes an immutable snapshot of the effective configuration when it
 starts and uses only that snapshot until it finishes. A reload that lands
