@@ -800,15 +800,17 @@ sync starts. Only `localhost`, `::1`, `[::1]`, `0:0:0:0:0:0:0:1` and
   distributed rate limiter.
 
 Unhandled errors (thrown route errors, validation failures, Fastify plugin
-errors) are returned by the shared error handler from
-`@devopsplaybook.io/common-utils/fastify-error-handler` with the body
-`{"statusCode":<code>,"error":"<reason phrase>","message":"<message>"}`, plus
-a `code` field when the error carries one. Client errors (4xx) keep their
-message and code; server errors (5xx) return the generic
-`{"statusCode":500,"error":"Internal Server Error","message":"Internal Server Error"}`
-and never include the thrown message or code, which stay in the server logs.
-The explicit endpoints above keep their own response bodies (401, 409, 429,
-202, and the `GET /api/status` 200/503 snapshot).
+errors) return `{"status":"error","message":"<message>"}` with the error's 4xx
+status code, or `500` with the generic `"Internal Server Error"` message;
+internal 5xx details are never sent to clients and stay in the server logs.
+This local handler is a deliberate divergence from
+`FastifyErrorHandlerRegister` in `@devopsplaybook.io/common-utils` (which stays
+a devDependency): the shared helper returns a different
+`{statusCode, error, message, code?}` body, and promoting `common-utils` to a
+runtime dependency would pull its native `better-sqlite3` dependency into the
+production image, where `npm ci --omit=dev` has no build toolchain and the
+build fails. The explicit endpoints above keep their own response bodies
+(401, 409, 429, 202, and the `GET /api/status` 200/503 snapshot).
 
 The safest pattern is to keep the loopback default and never expose the port:
 reach the API through `kubectl exec`/`kubectl port-forward` when needed. If a
@@ -1180,16 +1182,17 @@ through an Ingress or a LoadBalancer Service.
 
 ### Upgrade notes (0.24.0)
 
-- **Shared Fastify error handler.** `@devopsplaybook.io/common-utils` moved
-  from devDependencies to dependencies (imported through the
-  `fastify-error-handler` subpath, which only loads Node's `http`), and the
-  local error handler was replaced by the shared `FastifyErrorHandlerRegister`.
-  Unhandled error responses now use the body
-  `{"statusCode","error","message","code"?}` instead of `{"status","message"}`.
-  Server errors (5xx) still hide internal details behind a generic
-  `Internal Server Error` and are logged server-side at error level; client
-  errors (4xx) keep their message and code. Explicit API responses (401, 409,
-  429, 202 and the `/api/status` 200/503 bodies) are unchanged.
+- **Fastify error handler divergence documented (not adopted).** Adopting
+  `FastifyErrorHandlerRegister` from `@devopsplaybook.io/common-utils` was
+  evaluated and rejected: it would change the documented
+  `{"status":"error","message"}` body to
+  `{"statusCode","error","message","code"?}` and promoting `common-utils` to a
+  runtime dependency pulls its native `better-sqlite3` dependency into the
+  Alpine `prod-deps` image stage, where `npm ci --omit=dev` has no build
+  toolchain and fails. The local handler stays, keeps 5xx responses free of
+  internal messages, and the divergence is documented in `src/Api.ts`,
+  `AGENTS.md` and the API section of this README. No dependency or runtime
+  behaviour change.
 - **`/api/status` documentation alignment.** The README example now includes
   the `unknownProviders`, `unavailableProviders`, `cleanupAborted` and
   `deadlineExceeded` fields returned by `SyncRunResult`, and the
@@ -1197,7 +1200,6 @@ through an Ingress or a LoadBalancer Service.
   reason.
 - **Bounded `lastError`.** `GET /api/status` truncates `sync.lastError` to 256
   characters (longer messages end with `...`); short messages are unchanged.
-  The endpoint is still loopback/untrusted-input-only as documented above.
 
 ### Upgrade notes (0.22.0)
 

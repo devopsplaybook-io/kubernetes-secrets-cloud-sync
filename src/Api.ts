@@ -1,8 +1,7 @@
-import { FastifyErrorHandlerRegister } from "@devopsplaybook.io/common-utils/fastify-error-handler";
 import { StandardLogger, StandardTracer } from "@devopsplaybook.io/otel-utils";
 import { StandardTracerFastifyRegisterHooks } from "@devopsplaybook.io/otel-utils-fastify";
 import { createHash, timingSafeEqual } from "crypto";
-import Fastify, { FastifyInstance } from "fastify";
+import Fastify, { FastifyError, FastifyInstance } from "fastify";
 import { Config } from "./Config";
 import { toError } from "./OTelContext";
 import { SingleFlightRunner } from "./SyncRunner";
@@ -200,7 +199,6 @@ export function createApiServer(
     );
   }
   const app = Fastify({ logger: false, forceCloseConnections: true });
-  FastifyErrorHandlerRegister(app);
   let lastManualSyncAt: number | undefined;
 
   StandardTracerFastifyRegisterHooks(app, tracer, logger, {
@@ -283,6 +281,25 @@ export function createApiServer(
       return reply.code(202).send({ status: "accepted" });
     },
   );
+
+  // Deliberately local instead of FastifyErrorHandlerRegister from
+  // @devopsplaybook.io/common-utils (devDependency only): adopting it would
+  // pull that package's native better-sqlite3 dependency into the production
+  // image, where `npm ci --omit=dev` runs without a build toolchain, and it
+  // would change the documented `{status, message}` error body. Internal 5xx
+  // messages are still hidden; the OTel plugin logs errors with trace context.
+  app.setErrorHandler<FastifyError>((error, _request, reply) => {
+    const statusCode =
+      typeof error.statusCode === "number" &&
+      error.statusCode >= 400 &&
+      error.statusCode < 500
+        ? error.statusCode
+        : 500;
+    reply.code(statusCode).send({
+      status: "error",
+      message: statusCode === 500 ? "Internal Server Error" : error.message,
+    });
+  });
 
   return app;
 }

@@ -580,31 +580,10 @@ describe("createApiServer", () => {
 
     expect(response.statusCode).toBe(500);
     expect(response.json()).toEqual({
-      statusCode: 500,
-      error: "Internal Server Error",
+      status: "error",
       message: "Internal Server Error",
     });
     expect(response.payload).not.toContain("internal detail");
     expect(response.payload).not.toContain("SQLITE_READONLY");
-  });
-
-  it("keeps client error messages and codes in the shared error body", async () => {
-    build();
-    app!.get("/api/__bad", async () => {
-      throw Object.assign(new Error("invalid payload"), {
-        statusCode: 400,
-        code: "FST_ERR_BAD_PAYLOAD",
-      });
-    });
-
-    const response = await app!.inject({ method: "GET", url: "/api/__bad" });
-
-    expect(response.statusCode).toBe(400);
-    expect(response.json()).toEqual({
-      statusCode: 400,
-      error: "Bad Request",
-      message: "invalid payload",
-      code: "FST_ERR_BAD_PAYLOAD",
-    });
   });
 });
