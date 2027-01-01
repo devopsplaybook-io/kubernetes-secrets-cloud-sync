@@ -255,9 +255,9 @@ describe("ResticSource", () => {
     it("resolves the newest snapshot and dumps secrets from it", async () => {
       const cycle = source.beginCycle(["name-a", "name-b"]);
       completeSnapshotResolution([
-        { id: "old", short_id: "old00000", time: "2026-10-01T00:00:00Z" },
-        { id: "newest", short_id: "new00000", time: "2026-10-22T06:00:00Z" },
-        { id: "middle", short_id: "mid00000", time: "2026-10-10T00:00:00Z" },
+        { id: "aaaaaaaa", short_id: "old00000", time: "2026-10-01T00:00:00Z" },
+        { id: "bbbbbbbb", short_id: "new00000", time: "2026-10-22T06:00:00Z" },
+        { id: "cccccccc", short_id: "mid00000", time: "2026-10-10T00:00:00Z" },
       ]);
       await cycle;
 
@@ -273,7 +273,7 @@ describe("ResticSource", () => {
       });
       expect(spawn.mock.calls[1][1]).toEqual([
         "dump",
-        "newest",
+        "bbbbbbbb",
         "/secrets/name-a.json",
       ]);
     });
@@ -281,8 +281,8 @@ describe("ResticSource", () => {
     it("breaks time ties by snapshot id", async () => {
       const cycle = source.beginCycle(["name-a"]);
       completeSnapshotResolution([
-        { id: "aaa", time: "2026-10-22T06:00:00Z" },
-        { id: "zzz", time: "2026-10-22T06:00:00Z" },
+        { id: "aaaaaaaa", time: "2026-10-22T06:00:00Z" },
+        { id: "ffffffff", time: "2026-10-22T06:00:00Z" },
       ]);
       await cycle;
 
@@ -291,7 +291,7 @@ describe("ResticSource", () => {
       await fetch;
       expect(spawn.mock.calls[1][1]).toEqual([
         "dump",
-        "zzz",
+        "ffffffff",
         "/secrets/name-a.json",
       ]);
     });
@@ -352,11 +352,74 @@ describe("ResticSource", () => {
       );
     });
 
+    it.each([
+      ["aaaaaaaa", "short id"],
+      ["a".repeat(64), "full id"],
+    ])("accepts a valid %s snapshot id (%s) and dumps with it", async (id) => {
+      const cycle = source.beginCycle(["name-a"]);
+      completeSnapshotResolution([{ id, time: "2026-10-22T06:00:00Z" }]);
+      await cycle;
+
+      const fetch = source.fetchSecret("name-a");
+      completeDump({ key: "value" });
+      await fetch;
+
+      expect(spawn.mock.calls[1][1]).toEqual([
+        "dump",
+        id,
+        "/secrets/name-a.json",
+      ]);
+    });
+
+    it.each([
+      "1234567",
+      "a".repeat(65),
+      "ABCDEF12",
+      "zzzzzzzz",
+      "-abcdef12",
+      "aaaa aaaa",
+      "aaaaaaaa\n",
+    ])(
+      "ignores invalid snapshot id %p in favour of an older valid one",
+      async (invalidId) => {
+        const cycle = source.beginCycle(["name-a"]);
+        completeSnapshotResolution([
+          { id: "bbbbbbbb", time: "2026-10-01T00:00:00Z" },
+          { id: invalidId, time: "2026-10-22T06:00:00Z" },
+        ]);
+        await cycle;
+
+        const fetch = source.fetchSecret("name-a");
+        completeDump({ key: "value" });
+        await expect(fetch).resolves.toMatchObject({ secretName: "name-a" });
+        expect(spawn.mock.calls[1][1]).toEqual([
+          "dump",
+          "bbbbbbbb",
+          "/secrets/name-a.json",
+        ]);
+      },
+    );
+
+    it("fails with a clear error when no snapshot id has a valid shape", async () => {
+      const cycle = source.beginCycle(["name-a"]);
+      completeSnapshotResolution([
+        { id: "-abcdef12", time: "2026-10-22T06:00:00Z" },
+        { id: "NEWEST123", time: "2026-10-22T07:00:00Z" },
+      ]);
+      await cycle;
+
+      await expect(source.fetchSecret("name-a")).rejects.toThrow(
+        "restic snapshots returned no usable snapshot id (expected 8-64 lowercase hex characters)",
+      );
+      // Only the snapshots call spawned; no dump for an unusable snapshot.
+      expect(spawn).toHaveBeenCalledTimes(1);
+    });
+
     it("dumps with the repository/password captured by beginCycle after a mid-cycle change", async () => {
       const snap = config.snapshot();
       const cycle = source.beginCycle(["db"], { config: snap });
       completeSnapshotResolution([
-        { id: "snap-1", time: "2026-10-22T06:00:00Z" },
+        { id: "a1b2c3d4", time: "2026-10-22T06:00:00Z" },
       ]);
       await cycle;
 
@@ -386,7 +449,7 @@ describe("ResticSource", () => {
 
       const cycle = source.beginCycle(["name-a"]);
       completeSnapshotResolution([
-        { id: "snap-1", time: "2026-10-22T06:00:00Z" },
+        { id: "a1b2c3d4", time: "2026-10-22T06:00:00Z" },
       ]);
       await cycle;
 
@@ -406,7 +469,7 @@ describe("ResticSource", () => {
 
       const cycle = source.beginCycle(["name-a"]);
       completeSnapshotResolution([
-        { id: "snap-1", time: "2026-10-22T06:00:00Z" },
+        { id: "a1b2c3d4", time: "2026-10-22T06:00:00Z" },
       ]);
       await cycle;
 
@@ -422,7 +485,7 @@ describe("ResticSource", () => {
     it("fails the cycle when the newest snapshot is too old", async () => {
       const cycle = source.beginCycle(["name-a"]);
       completeSnapshotResolution([
-        { id: "stale", time: "2026-10-01T00:00:00Z" },
+        { id: "5a1e5a1e", time: "2026-10-01T00:00:00Z" },
       ]);
       await cycle;
 
@@ -436,7 +499,7 @@ describe("ResticSource", () => {
     it("accepts a snapshot within the configured maximum age", async () => {
       const cycle = source.beginCycle(["name-a"]);
       completeSnapshotResolution([
-        { id: "fresh", time: new Date(Date.now() - 60_000).toISOString() },
+        { id: "f4e5f4e5", time: new Date(Date.now() - 60_000).toISOString() },
       ]);
       await cycle;
 
@@ -449,7 +512,7 @@ describe("ResticSource", () => {
       config.RESTIC_MAX_SNAPSHOT_AGE_SECONDS = 0;
       const cycle = source.beginCycle(["name-a"]);
       completeSnapshotResolution([
-        { id: "old", time: "2020-01-01T00:00:00Z" },
+        { id: "aaaaaaaa", time: "2020-01-01T00:00:00Z" },
       ]);
       await cycle;
 
@@ -469,7 +532,7 @@ describe("ResticSource", () => {
 
       const cycle = defaultSource.beginCycle(["name-a"]);
       completeSnapshotResolution([
-        { id: "old", time: "2020-01-01T00:00:00Z" },
+        { id: "aaaaaaaa", time: "2020-01-01T00:00:00Z" },
       ]);
       await cycle;
 
@@ -480,7 +543,7 @@ describe("ResticSource", () => {
 
     it("fails when the snapshot time is unparseable and the guard is enabled", async () => {
       const cycle = source.beginCycle(["name-a"]);
-      completeSnapshotResolution([{ id: "no-time" }]);
+      completeSnapshotResolution([{ id: "0a0b0c0d" }]);
       await cycle;
 
       await expect(source.fetchSecret("name-a")).rejects.toThrow(
@@ -491,6 +554,15 @@ describe("ResticSource", () => {
   });
 
   describe("fetchSecret", () => {
+    it("rejects an invalid snapshot id before spawning restic", async () => {
+      (source as unknown as { snapshotId?: string }).snapshotId = "-abcdef12";
+
+      await expect(source.fetchSecret("name-a")).rejects.toThrow(
+        'Invalid restic snapshot id "-abcdef12": expected 8-64 lowercase hex characters',
+      );
+      expect(spawn).not.toHaveBeenCalled();
+    });
+
     it("uses restic dump and never restores the snapshot", async () => {
       const fetch = source.fetchSecret("feedwatcher");
       completeDump({ LLM_MODEL: "gpt-4" });
@@ -930,7 +1002,7 @@ describe("ResticSource", () => {
 
       const cycle = source.beginCycle(names);
       completeSnapshotResolution([
-        { id: "snap-1", time: "2026-10-22T06:00:00Z" },
+        { id: "a1b2c3d4", time: "2026-10-22T06:00:00Z" },
       ]);
       await cycle;
 

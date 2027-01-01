@@ -128,7 +128,12 @@ listens and never checks the binding.
 
 Configuration reload (deployment mode) polls `config.json` every 10s with a 1s
 debounce, serializes reloads, and reschedules cron when
-`SYNC_CRON_SCHEDULE` changes. Each cycle reads a frozen snapshot
+`SYNC_CRON_SCHEDULE` changes. Reload is symmetric with construction: each
+reload recomputes the effective config from env > `config.json` > declared
+defaults, so removing a key (and its env var) restores its default, including
+clearing removed credentials from memory; `ANNOTATION_PREFIX` is validated at
+load (invalid/empty values fail startup and reject a reload, keeping the
+previous config). Each cycle reads a frozen snapshot
 (`Config.snapshot()`) at start and passes it to sources, so a reload landing
 mid-cycle applies uniformly on the next cycle instead of mutating a running sync. Settings bound at construction time
 (`JOB_MODE`, prefixes, cloud regions/credentials, `LOG_LEVEL`, Kubernetes
@@ -214,6 +219,9 @@ is a valid label value (<= 63 chars). `src/SecretName.ts` holds the pure helpers
   `RESTIC_PATH` are validated (letters/digits/`.`, `_`, `-`, `/`; no `..`,
   empty segments or leading/trailing slash). stdout/stderr are decoded with a
   streaming UTF-8 decoder and capped at `RESTIC_MAX_OUTPUT_BYTES` per stream.
+  Snapshot ids from `restic snapshots --json` are shape-validated (8-64
+  lowercase hex) before argv use: invalid ids are ignored during selection and
+  a malformed id fails the fetch with a clear error without spawning restic.
   Each invocation runs `detached` and the whole process group is killed with
   `SIGKILL` after `RESTIC_TIMEOUT_SECONDS` or on abort. Only transient failures
   (timeouts, exit 11 lock, transient spawn errors, network-style stderr) are
@@ -238,6 +246,11 @@ All config is loaded by `Config.reload()` in this priority order:
 1. Environment variables (highest priority)
 2. `config.json` file
 3. Class defaults
+
+Reload is symmetric with construction: fields missing from env and
+`config.json` revert to their declared defaults (including credentials), and
+`ANNOTATION_PREFIX` is validated at load (invalid values fail startup and reject
+a reload).
 
 Key configuration values:
 

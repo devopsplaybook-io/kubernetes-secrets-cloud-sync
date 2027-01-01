@@ -160,6 +160,21 @@ export class SecretSync {
         `Found ${requests.length} namespace(s) with sync annotations`,
       );
 
+      // Index every annotation's namespace by provider once per cycle,
+      // regardless of allow-list/availability/over-limit, so a failed
+      // beginCycle marks the same namespaces without rescanning requests.
+      const namespacesByProvider = new Map<string, Set<string>>();
+      for (const request of requests) {
+        for (const annotation of request.annotations) {
+          let namespaces = namespacesByProvider.get(annotation.provider);
+          if (!namespaces) {
+            namespaces = new Set<string>();
+            namespacesByProvider.set(annotation.provider, namespaces);
+          }
+          namespaces.add(request.namespace);
+        }
+      }
+
       // Build the expected set from annotations regardless of fetch outcome.
       for (const request of requests) {
         for (const annotation of request.annotations) {
@@ -302,6 +317,16 @@ export class SecretSync {
         }
       }
 
+      const namespacesByFetchKey = new Map<string, Set<string>>();
+      for (const target of upsertTargets.values()) {
+        let namespaces = namespacesByFetchKey.get(target.fetchKey);
+        if (!namespaces) {
+          namespaces = new Set<string>();
+          namespacesByFetchKey.set(target.fetchKey, namespaces);
+        }
+        namespaces.add(target.namespace);
+      }
+
       uniqueFetches = fetchRequests.size;
       duplicatesAvoided = referencesRequested - uniqueFetches;
       phase = "start source cycles";
@@ -334,12 +359,8 @@ export class SecretSync {
               continue;
             }
             errors++;
-            for (const request of requests) {
-              for (const annotation of request.annotations) {
-                if (annotation.provider === provider) {
-                  failedNamespaces.add(request.namespace);
-                }
-              }
+            for (const ns of namespacesByProvider.get(provider) ?? []) {
+              failedNamespaces.add(ns);
             }
             logger.error(
               `Secret source ${provider} beginCycle failed: ${toError(error).message}`,
@@ -392,10 +413,8 @@ export class SecretSync {
             continue;
           }
           errors++;
-          for (const target of upsertTargets.values()) {
-            if (target.fetchKey === fetchKey) {
-              failedNamespaces.add(target.namespace);
-            }
+          for (const ns of namespacesByFetchKey.get(fetchKey) ?? []) {
+            failedNamespaces.add(ns);
           }
           const [provider, secretName] = fetchKey.split("\0");
           if (this.isNotFoundError(outcome.error)) {
