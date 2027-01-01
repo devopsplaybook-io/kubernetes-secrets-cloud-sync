@@ -1,6 +1,6 @@
 {
   "name": "kubernetes-secrets-cloud-sync",
-  "version": "0.23.0",
+  "version": "0.24.0",
   "author": "",
   "license": "MIT",
   "engines": {
@@ -21,6 +21,7 @@
     "@alicloud/openapi-client": "^0.4.15",
     "@alicloud/tea-util": "^1.4.11",
     "@aws-sdk/client-secrets-manager": "^3.1200.0",
+    "@devopsplaybook.io/common-utils": "^2.25.0",
     "@devopsplaybook.io/otel-utils": "^1.22.2",
     "@devopsplaybook.io/otel-utils-fastify": "^1.16.0",
     "@kubernetes/client-node": "^2.0.3",
@@ -41,8 +42,7 @@
     "jest": "^30.5.2",
     "oxlint": "^1.100.0",
     "tsx": "^4.23.18",
-    "typescript": "^7.1.2",
-    "@devopsplaybook.io/common-utils": "^2.25.0"
+    "typescript": "^7.1.2"
   },
   "overrides": {
     "glob": "15.0.20",

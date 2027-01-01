@@ -123,8 +123,12 @@ trigger during a cron/initial run returns 409 instead of starting a second
 cycle; when `API_AUTH_TOKEN` is set it first requires a constant-time
 `Authorization: Bearer` check (401 + `WWW-Authenticate` otherwise), then applies
 an in-process `API_SYNC_MIN_INTERVAL_SECONDS` cooldown (429 + `Retry-After`)
-before accepting (202). `GET /api/status` stays unauthenticated. Job mode never
-listens and never checks the binding.
+before accepting (202). `GET /api/status` stays unauthenticated; `sync.lastError` is truncated to 256
+characters. Unhandled Fastify errors go through the shared
+`FastifyErrorHandlerRegister` from
+`@devopsplaybook.io/common-utils/fastify-error-handler` (4xx keep message/code,
+5xx return a generic `Internal Server Error` without the thrown message). Job
+mode never listens and never checks the binding.
 
 Configuration reload (deployment mode) polls `config.json` every 10s with a 1s
 debounce, serializes reloads, and reschedules cron when

@@ -1,13 +1,16 @@
+import { FastifyErrorHandlerRegister } from "@devopsplaybook.io/common-utils/fastify-error-handler";
 import { StandardLogger, StandardTracer } from "@devopsplaybook.io/otel-utils";
 import { StandardTracerFastifyRegisterHooks } from "@devopsplaybook.io/otel-utils-fastify";
 import { createHash, timingSafeEqual } from "crypto";
-import Fastify, { FastifyError, FastifyInstance } from "fastify";
+import Fastify, { FastifyInstance } from "fastify";
 import { Config } from "./Config";
 import { toError } from "./OTelContext";
 import { SingleFlightRunner } from "./SyncRunner";
 import { SyncRunResult } from "./types";
 
 export type SyncOutcome = "success" | "partial" | "failure";
+
+const MAX_LAST_ERROR_LENGTH = 256;
 
 export interface SyncStatusSnapshot {
   status: "ok" | "degraded";
@@ -144,7 +147,11 @@ export class SyncStatus {
   markRunFailed(error: unknown): void {
     this.lastEnd = new Date().toISOString();
     this.lastOutcome = "failure";
-    this.lastError = toError(error).message;
+    const message = toError(error).message;
+    this.lastError =
+      message.length > MAX_LAST_ERROR_LENGTH
+        ? `${message.slice(0, MAX_LAST_ERROR_LENGTH - 3)}...`
+        : message;
     this.lastResult = null;
   }
 
@@ -193,6 +200,7 @@ export function createApiServer(
     );
   }
   const app = Fastify({ logger: false, forceCloseConnections: true });
+  FastifyErrorHandlerRegister(app);
   let lastManualSyncAt: number | undefined;
 
   StandardTracerFastifyRegisterHooks(app, tracer, logger, {
@@ -275,21 +283,6 @@ export function createApiServer(
       return reply.code(202).send({ status: "accepted" });
     },
   );
-
-  // Never return internal error messages to HTTP clients: the OTel plugin has
-  // already logged the error with trace context.
-  app.setErrorHandler<FastifyError>((error, _request, reply) => {
-    const statusCode =
-      typeof error.statusCode === "number" &&
-      error.statusCode >= 400 &&
-      error.statusCode < 500
-        ? error.statusCode
-        : 500;
-    reply.code(statusCode).send({
-      status: "error",
-      message: statusCode === 500 ? "Internal Server Error" : error.message,
-    });
-  });
 
   return app;
 }

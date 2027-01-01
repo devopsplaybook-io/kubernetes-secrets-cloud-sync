@@ -799,6 +799,17 @@ sync starts. Only `localhost`, `::1`, `[::1]`, `0:0:0:0:0:0:0:1` and
   in-process, which matches the single-replica requirement; it is not a
   distributed rate limiter.
 
+Unhandled errors (thrown route errors, validation failures, Fastify plugin
+errors) are returned by the shared error handler from
+`@devopsplaybook.io/common-utils/fastify-error-handler` with the body
+`{"statusCode":<code>,"error":"<reason phrase>","message":"<message>"}`, plus
+a `code` field when the error carries one. Client errors (4xx) keep their
+message and code; server errors (5xx) return the generic
+`{"statusCode":500,"error":"Internal Server Error","message":"Internal Server Error"}`
+and never include the thrown message or code, which stay in the server logs.
+The explicit endpoints above keep their own response bodies (401, 409, 429,
+202, and the `GET /api/status` 200/503 snapshot).
+
 The safest pattern is to keep the loopback default and never expose the port:
 reach the API through `kubectl exec`/`kubectl port-forward` when needed. If a
 Service or remote caller is required, bind `0.0.0.0`, provide a token and
@@ -845,7 +856,7 @@ a hot reload, or a failed configuration reload). It also reports the last sync:
 {
   "status": "ok",
   "service": "kubernetes-secrets-cloud-sync",
-  "version": "0.22.0",
+  "version": "0.24.0",
   "mode": "deployment",
   "running": true,
   "uptimeSeconds": 12,
@@ -866,7 +877,11 @@ a hot reload, or a failed configuration reload). It also reports the last sync:
       "errors": 0,
       "failedNamespaces": [],
       "namespaceListSucceeded": true,
+      "unknownProviders": [],
+      "unavailableProviders": [],
       "disallowedProviders": [],
+      "cleanupAborted": false,
+      "deadlineExceeded": false,
       "durationMs": 2000
     }
   }
@@ -878,13 +893,18 @@ a hot reload, or a failed configuration reload). It also reports the last sync:
 `requestedSecrets` counts every pair referenced by annotations, and
 `skippedSecrets` the requested pairs that were never scheduled (unknown,
 unavailable or disallowed provider, over-limit annotation, or a name
-collision). `disallowedProviders` lists the providers that annotations
-referenced but the namespace's
-[allow-list](#per-namespace-source-allow-list) rejected.
+collision). `unknownProviders` lists providers with no registered source,
+`unavailableProviders` registered providers whose `isAvailable()` returned
+false, and `disallowedProviders` providers that annotations referenced but the
+namespace's [allow-list](#per-namespace-source-allow-list) rejected.
+`cleanupAborted` is true when orphan cleanup stopped early (deletion threshold
+or cycle deadline), and `deadlineExceeded` is true when the cycle deadline
+aborted the run.
 
 `sync.lastOutcome` is `success` for a clean run, `partial` when some operations
 failed but data was synced, and `failure` when the namespace listing failed or
-nothing requested could be fetched. `sync.inFlight` and the last-run fields are
+nothing requested could be fetched. `sync.lastError` is the failed run's error
+message, truncated to 256 characters. `sync.inFlight` and the last-run fields are
 informational: a failed sync does **not** change the status code, so a cloud
 outage never causes a pod restart. The state is in-memory and resets when the
 process restarts. Requests are traced, except `GET /api/status` itself (probe
@@ -1157,6 +1177,27 @@ spec:
 Keep the loopback default and use `exec` probes (or the image `HEALTHCHECK`)
 when no Service or remote trigger is needed. Never publish this Deployment
 through an Ingress or a LoadBalancer Service.
+
+### Upgrade notes (0.24.0)
+
+- **Shared Fastify error handler.** `@devopsplaybook.io/common-utils` moved
+  from devDependencies to dependencies (imported through the
+  `fastify-error-handler` subpath, which only loads Node's `http`), and the
+  local error handler was replaced by the shared `FastifyErrorHandlerRegister`.
+  Unhandled error responses now use the body
+  `{"statusCode","error","message","code"?}` instead of `{"status","message"}`.
+  Server errors (5xx) still hide internal details behind a generic
+  `Internal Server Error` and are logged server-side at error level; client
+  errors (4xx) keep their message and code. Explicit API responses (401, 409,
+  429, 202 and the `/api/status` 200/503 bodies) are unchanged.
+- **`/api/status` documentation alignment.** The README example now includes
+  the `unknownProviders`, `unavailableProviders`, `cleanupAborted` and
+  `deadlineExceeded` fields returned by `SyncRunResult`, and the
+  `skippedSecrets` comment in `src/types.ts` mentions the disallowed-provider
+  reason.
+- **Bounded `lastError`.** `GET /api/status` truncates `sync.lastError` to 256
+  characters (longer messages end with `...`); short messages are unchanged.
+  The endpoint is still loopback/untrusted-input-only as documented above.
 
 ### Upgrade notes (0.22.0)
 
