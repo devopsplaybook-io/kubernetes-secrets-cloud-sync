@@ -304,7 +304,9 @@ Every Secret created by the controller is labeled
 label, see [Orphan cleanup](#orphan-cleanup)). Before writing, the controller
 takes one paginated, metadata-only list of the Secrets this instance manages and
 uses it to seed the ownership/change check, so an already-managed Secret is not
-re-read individually. A Secret that is not managed by the controller (and names
+re-read individually. This LIST-seeded fast path trusts the
+`cloudsync.devopsplaybook.io/data-hash` annotation rather than the actual data
+(see [Change detection](#change-detection)). A Secret that is not managed by the controller (and names
 it has not seen before) is **never overwritten**: unknown, foreign and legacy
 names are still read individually, and a Secret that is not managed by the
 controller fails to sync with an error in the logs.
@@ -323,8 +325,11 @@ metadata:
 On adoption, and on every later update, labels and annotations not owned by the
 controller are preserved, while the `data` section is replaced by the cloud
 payload (stale keys are removed). Updates are JSON Patch operations guarded by a
-`resourceVersion` test, so a concurrent writer is detected (the controller
-re-reads and retries once) instead of being silently overwritten.
+`test /metadata/resourceVersion` operation. A failed `test` (or create conflict)
+returns HTTP 422 (409 for create races): the controller re-reads the Secret and,
+if the resourceVersion changed, re-asserts ownership and retries once with fresh
+metadata comparing actual data. If the resourceVersion is unchanged or the
+Secret was deleted, the error is surfaced instead of overwriting.
 
 Ownership includes the instance label: a Secret managed by another controller
 instance (different `ANNOTATION_PREFIX`) is refused unless it carries the same
@@ -494,14 +499,30 @@ The `restic` CLI must be available on the container `PATH` (included in the prov
 ### Change detection
 
 Each managed Secret carries a `cloudsync.devopsplaybook.io/data-hash`
-annotation (SHA-256 of the canonical payload, independent of key order). On
-every cycle the controller compares both the hash and the actual Secret data:
+annotation (SHA-256 of the canonical payload, independent of key order).
+Change detection has two paths:
 
-- payload and metadata unchanged: no API write at all;
-- only metadata changed (labels/annotations): a metadata-only patch, the
-  `data` field is left untouched;
-- payload changed (even when the stored hash says otherwise): `data` is
-  patched together with the new hash.
+- **Fast path (metadata-only LIST):** for a managed Secret seeded from the
+  per-cycle LIST, the controller trusts the `data-hash` annotation. When it
+  equals the desired hash the Secret is reported "unchanged" without a
+  per-Secret GET; when it differs, `data` and the new hash are patched without
+  a GET; a metadata-only patch is produced when only labels/annotations differ.
+  This is deliberate: it avoids one GET per managed Secret per cycle (measured
+  baseline: 73 unchanged / 0 updated in 105 s).
+- **GET-first path:** unknown, foreign, adopted and legacy Secrets (no
+  `data-hash` annotation), and every retry after a patch conflict, are read
+  individually and the actual data is compared with the desired payload:
+  - payload and metadata unchanged: no API write at all;
+  - only metadata changed (labels/annotations): a metadata-only patch, the
+    `data` field is left untouched;
+  - payload changed (even when the stored hash says otherwise): `data` is
+    patched together with the new hash.
+
+The fast path trusts the annotation, so an out-of-band edit of `data` that
+leaves the `data-hash` annotation untouched is **not** detected on a normal
+cycle. To reconcile such drift, set `SYNC_FULL_VERIFY_EVERY_N_CYCLES` (`N > 0`):
+every Nth cycle skips the fast path and does a full GET + actual-data compare
+for every managed Secret. `0` (the default) disables it.
 
 Secrets created before this behaviour existed have no `data-hash` annotation:
 the first cycle after the upgrade only patches their metadata, and from the
@@ -523,8 +544,11 @@ Individual Kubernetes requests are bounded by `K8S_REQUEST_TIMEOUT_MS` (default
 `K8S_RETRY_MAX_ATTEMPTS` (default `3`) on `429` and `5xx` responses and on
 transient network errors, using exponential backoff with jitter and honoring a
 `Retry-After` header (capped at 30s). Creates are never retried, so a
-partially-applied write is not duplicated. `409` conflicts keep their own
-re-read-and-retry-once path, separate from the transient retry policy.
+partially-applied write is not duplicated. Patch conflicts — a failed
+`test /metadata/resourceVersion` (HTTP 422) and `409` — are handled explicitly
+by the write path's re-read-and-retry-once logic, separate from the transient
+retry policy; `422` is not a generic retryable error (the generic wrapper retries
+only 429/5xx/network/timeout).
 
 AWS Secrets Manager uses the SDK's `NodeHttpHandler` with
 `AWS_SECRETSMANAGER_CONNECT_TIMEOUT_MS` (default `10000`) and
@@ -580,6 +604,7 @@ Configuration can be set via `config.json` or environment variables:
 | `ORPHAN_CLEANUP_MAX_DELETIONS`         | `50`                                  | Abort cleanup above this many orphans        |
 | `SYNC_FETCH_CONCURRENCY`               | `4`                                   | Max concurrent cloud secret fetches (1-32)   |
 | `SYNC_WRITE_CONCURRENCY`               | `4`                                   | Max concurrent Kubernetes Secret writes      |
+| `SYNC_FULL_VERIFY_EVERY_N_CYCLES`      | `0`                                   | Every N cycles force a full GET + data compare, bypassing the data-hash fast path; 0 disables (0-1000) |
 | `SYNC_ALLOWED_PARTIAL_FAILURES`        | `0`                                   | Job-mode error budget (0-10000)              |
 | `SYNC_CYCLE_TIMEOUT_SECONDS`           | `300`                                 | Whole-cycle deadline (1-7200)                |
 | `SYNC_MAX_SECRETS_PER_ANNOTATION`      | `100`                                 | Max secret names per annotation (1-1000)     |
@@ -625,8 +650,9 @@ Applied on the next cycle without a restart:
 - `DELETE_ORPHANED_SECRETS`, `ORPHAN_CLEANUP_DRY_RUN`,
   `ORPHAN_CLEANUP_MAX_DELETIONS`;
 - `SYNC_FETCH_CONCURRENCY`, `SYNC_WRITE_CONCURRENCY`,
-  `SYNC_ALLOWED_PARTIAL_FAILURES`, `SYNC_CYCLE_TIMEOUT_SECONDS`,
-  `SYNC_MAX_SECRETS_PER_ANNOTATION`, `SHUTDOWN_GRACE_PERIOD_SECONDS`;
+  `SYNC_FULL_VERIFY_EVERY_N_CYCLES`, `SYNC_ALLOWED_PARTIAL_FAILURES`,
+  `SYNC_CYCLE_TIMEOUT_SECONDS`, `SYNC_MAX_SECRETS_PER_ANNOTATION`,
+  `SHUTDOWN_GRACE_PERIOD_SECONDS`;
 - `RESTIC_REPOSITORY`, `RESTIC_PASSWORD`, `RESTIC_PATH`, `RESTIC_OPTIONS`,
   `RESTIC_HOST`, `RESTIC_TAG`, `RESTIC_SNAPSHOT_PATH`,
   `RESTIC_MAX_SNAPSHOT_AGE_SECONDS`, `RESTIC_MAX_OUTPUT_BYTES`,
@@ -808,7 +834,7 @@ a hot reload, or a failed configuration reload). It also reports the last sync:
 {
   "status": "ok",
   "service": "kubernetes-secrets-cloud-sync",
-  "version": "0.21.1",
+  "version": "0.22.0",
   "mode": "deployment",
   "running": true,
   "uptimeSeconds": 12,
@@ -1120,6 +1146,28 @@ spec:
 Keep the loopback default and use `exec` probes (or the image `HEALTHCHECK`)
 when no Service or remote trigger is needed. Never publish this Deployment
 through an Ingress or a LoadBalancer Service.
+
+### Upgrade notes (0.22.0)
+
+- **JSON Patch conflict retry fixed (422).** A failed `test
+  /metadata/resourceVersion` operation returns HTTP 422 from the Kubernetes API
+  (not 409), so the documented retry never triggered and a concurrent write
+  failed the Secret. On 422 the controller now re-reads the Secret and, only if
+  the resourceVersion changed, re-asserts ownership and retries the patch once
+  with fresh metadata and an actual-data compare. An unchanged or deleted
+  Secret surfaces the error instead of overwriting/recreating. The existing 409
+  create-race and patch handling is unchanged, and `422` remains non-retryable
+  in the generic request-retry wrapper.
+- **Hash fast-path semantics documented honestly.** The LIST-seeded fast path
+  trusts the `data-hash` annotation and avoids one GET per managed Secret per
+  cycle; out-of-band `data` edits that leave the annotation untouched are not
+  detected on a normal cycle. Actual data is compared on the GET-first path, on
+  conflict retries and on full-verification cycles.
+- **Opt-in periodic full verification.** New `SYNC_FULL_VERIFY_EVERY_N_CYCLES`
+  (default `0` = disabled, clamped `0-1000`, live-reloadable): every Nth cycle
+  forces a full GET + data compare for managed Secrets. In job mode only cycle
+  1 runs, so `N=1` verifies each run and `N>1` never triggers. Default
+  behaviour is unchanged; no new OpenTelemetry metric; no config migration.
 
 ### Upgrade notes (0.21.1)
 

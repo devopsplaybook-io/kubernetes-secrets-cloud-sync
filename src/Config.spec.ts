@@ -56,6 +56,7 @@ describe("Config", () => {
     delete process.env.RESTIC_MAX_SNAPSHOT_AGE_SECONDS;
     delete process.env.RESTIC_MAX_OUTPUT_BYTES;
     delete process.env.SYNC_MAX_SECRETS_PER_ANNOTATION;
+    delete process.env.SYNC_FULL_VERIFY_EVERY_N_CYCLES;
     delete process.env.ALIBABA_KMS_SECURITY_TOKEN;
     delete process.env.API_PORT;
     delete process.env.API_HOST;
@@ -105,6 +106,7 @@ describe("Config", () => {
       expect(config.RESTIC_MAX_OUTPUT_BYTES).toBe(8388608);
       expect(config.SYNC_FETCH_CONCURRENCY).toBe(4);
       expect(config.SYNC_WRITE_CONCURRENCY).toBe(4);
+      expect(config.SYNC_FULL_VERIFY_EVERY_N_CYCLES).toBe(0);
       expect(config.SYNC_ALLOWED_PARTIAL_FAILURES).toBe(0);
       expect(config.SYNC_MAX_SECRETS_PER_ANNOTATION).toBe(100);
       expect(config.API_PORT).toBe(8080);
@@ -418,6 +420,33 @@ describe("Config", () => {
       process.env.SYNC_ALLOWED_PARTIAL_FAILURES = "-1";
       await config.reload();
       expect(config.SYNC_ALLOWED_PARTIAL_FAILURES).toBe(0);
+    });
+
+    it("should parse, clamp and default SYNC_FULL_VERIFY_EVERY_N_CYCLES", async () => {
+      mockReadJson.mockResolvedValue({ SYNC_FULL_VERIFY_EVERY_N_CYCLES: 7 });
+      const config = new Config();
+      await config.reload();
+      expect(config.SYNC_FULL_VERIFY_EVERY_N_CYCLES).toBe(7);
+
+      process.env.SYNC_FULL_VERIFY_EVERY_N_CYCLES = "3";
+      await config.reload();
+      expect(config.SYNC_FULL_VERIFY_EVERY_N_CYCLES).toBe(3);
+
+      process.env.SYNC_FULL_VERIFY_EVERY_N_CYCLES = "0";
+      await config.reload();
+      expect(config.SYNC_FULL_VERIFY_EVERY_N_CYCLES).toBe(0);
+
+      process.env.SYNC_FULL_VERIFY_EVERY_N_CYCLES = "5000";
+      await config.reload();
+      expect(config.SYNC_FULL_VERIFY_EVERY_N_CYCLES).toBe(1000);
+
+      process.env.SYNC_FULL_VERIFY_EVERY_N_CYCLES = "-1";
+      await config.reload();
+      expect(config.SYNC_FULL_VERIFY_EVERY_N_CYCLES).toBe(0);
+
+      process.env.SYNC_FULL_VERIFY_EVERY_N_CYCLES = "garbage";
+      await config.reload();
+      expect(config.SYNC_FULL_VERIFY_EVERY_N_CYCLES).toBe(0);
     });
 
     it("should load API settings from config.json and environment", async () => {

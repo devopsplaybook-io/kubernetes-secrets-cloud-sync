@@ -80,6 +80,7 @@ const { ApiException } = jest.requireMock("@kubernetes/client-node") as {
 
 const NOT_FOUND = Object.assign(new Error("Not Found"), { code: 404 });
 const CONFLICT = Object.assign(new Error("Conflict"), { code: 409 });
+const INVALID_PATCH = Object.assign(new Error("Invalid"), { code: 422 });
 const MANAGED_LABELS = {
   "app.kubernetes.io/managed-by": "kubernetes-secrets-cloud-sync",
 };
@@ -88,6 +89,7 @@ function managedSecret(
   extra: {
     labels?: Record<string, string>;
     annotations?: Record<string, string>;
+    resourceVersion?: string;
   } = {},
 ) {
   return {
@@ -96,6 +98,9 @@ function managedSecret(
       namespace: "default",
       labels: { ...MANAGED_LABELS, ...extra.labels },
       annotations: extra.annotations ?? {},
+      ...(extra.resourceVersion !== undefined
+        ? { resourceVersion: extra.resourceVersion }
+        : {}),
     },
     type: "Opaque",
     data: {},
@@ -941,8 +946,98 @@ describe("KubernetesClient", () => {
       expect(mockPatchNamespacedSecret).toHaveBeenCalledTimes(1);
     });
 
-    it("retries a conflicting patch once with fresh metadata", async () => {
+    it("retries a 422 patch failure once when the resourceVersion changed", async () => {
+      const initial = managedSecret({ resourceVersion: "1" });
+      const fresh = managedSecret({ resourceVersion: "2" });
+      mockReadNamespacedSecret
+        .mockResolvedValueOnce(initial)
+        .mockResolvedValueOnce(fresh);
+      mockPatchNamespacedSecret
+        .mockRejectedValueOnce(INVALID_PATCH)
+        .mockResolvedValueOnce({});
+
+      await expect(
+        client.upsertSecret("default", "my-secret", { key: "value" }),
+      ).resolves.toBe("updated");
+
+      expect(mockReadNamespacedSecret).toHaveBeenCalledTimes(2);
+      expect(mockPatchNamespacedSecret).toHaveBeenCalledTimes(2);
+      const retryBody = mockPatchNamespacedSecret.mock.calls[1][0].body as Array<{
+        op: string;
+        path: string;
+        value?: unknown;
+      }>;
+      expect(retryBody[0]).toEqual({
+        op: "test",
+        path: "/metadata/resourceVersion",
+        value: "2",
+      });
+      expect(retryBody.find((op) => op.path === "/data")?.value).toEqual(
+        encodeData({ key: "value" }),
+      );
+    });
+
+    it("throws when the 422 retry fails again", async () => {
+      const initial = managedSecret({ resourceVersion: "1" });
+      const fresh = managedSecret({ resourceVersion: "2" });
+      mockReadNamespacedSecret
+        .mockResolvedValueOnce(initial)
+        .mockResolvedValueOnce(fresh);
+      mockPatchNamespacedSecret.mockRejectedValue(INVALID_PATCH);
+
+      await expect(
+        client.upsertSecret("default", "my-secret", { key: "value" }),
+      ).rejects.toThrow("Invalid");
+      expect(mockReadNamespacedSecret).toHaveBeenCalledTimes(2);
+      expect(mockPatchNamespacedSecret).toHaveBeenCalledTimes(2);
+    });
+
+    it("rethrows a 422 without retrying when the resourceVersion is unchanged", async () => {
+      const initial = managedSecret({ resourceVersion: "1" });
+      const unchanged = managedSecret({ resourceVersion: "1" });
+      mockReadNamespacedSecret
+        .mockResolvedValueOnce(initial)
+        .mockResolvedValueOnce(unchanged);
+      mockPatchNamespacedSecret.mockRejectedValue(INVALID_PATCH);
+
+      await expect(
+        client.upsertSecret("default", "my-secret", { key: "value" }),
+      ).rejects.toThrow("Invalid");
+      expect(mockReadNamespacedSecret).toHaveBeenCalledTimes(2);
+      expect(mockPatchNamespacedSecret).toHaveBeenCalledTimes(1);
+      expect(mockCreateNamespacedSecret).not.toHaveBeenCalled();
+    });
+
+    it("rethrows a 422 without recreating when the Secret was deleted", async () => {
+      const initial = managedSecret({ resourceVersion: "1" });
+      mockReadNamespacedSecret
+        .mockResolvedValueOnce(initial)
+        .mockRejectedValueOnce(NOT_FOUND);
+      mockPatchNamespacedSecret.mockRejectedValue(INVALID_PATCH);
+
+      await expect(
+        client.upsertSecret("default", "my-secret", { key: "value" }),
+      ).rejects.toThrow("Invalid");
+      expect(mockReadNamespacedSecret).toHaveBeenCalledTimes(2);
+      expect(mockPatchNamespacedSecret).toHaveBeenCalledTimes(1);
+      expect(mockCreateNamespacedSecret).not.toHaveBeenCalled();
+    });
+
+    it("rethrows a 422 without a GET when the patch had no resourceVersion test", async () => {
       mockReadNamespacedSecret.mockResolvedValue(managedSecret());
+      mockPatchNamespacedSecret.mockRejectedValueOnce(INVALID_PATCH);
+
+      await expect(
+        client.upsertSecret("default", "my-secret", { key: "value" }),
+      ).rejects.toThrow("Invalid");
+      expect(mockReadNamespacedSecret).toHaveBeenCalledTimes(1);
+      expect(mockPatchNamespacedSecret).toHaveBeenCalledTimes(1);
+    });
+
+    it("retries a 409 patch conflict once with fresh metadata", async () => {
+      mockReadNamespacedSecret
+        .mockResolvedValueOnce(managedSecret())
+        .mockResolvedValueOnce(managedSecret());
       mockPatchNamespacedSecret
         .mockRejectedValueOnce(CONFLICT)
         .mockResolvedValueOnce({});
@@ -952,9 +1047,13 @@ describe("KubernetesClient", () => {
       expect(mockPatchNamespacedSecret).toHaveBeenCalledTimes(2);
     });
 
-    it("throws when the patch keeps conflicting", async () => {
-      mockReadNamespacedSecret.mockResolvedValue(managedSecret());
-      mockPatchNamespacedSecret.mockRejectedValue(CONFLICT);
+    it("throws when the 409 patch keeps conflicting", async () => {
+      mockReadNamespacedSecret
+        .mockResolvedValueOnce(managedSecret())
+        .mockResolvedValueOnce(managedSecret());
+      mockPatchNamespacedSecret
+        .mockRejectedValueOnce(CONFLICT)
+        .mockRejectedValueOnce(CONFLICT);
 
       await expect(
         client.upsertSecret("default", "my-secret", { key: "value" }),
@@ -1196,13 +1295,13 @@ describe("KubernetesClient", () => {
       }
     });
 
-    it("re-reads and retries with a data compare when the listed patch conflicts", async () => {
+    it("re-reads and retries with a data compare when the listed patch fails with 422", async () => {
       mockPatchNamespacedSecret
-        .mockRejectedValueOnce(CONFLICT)
+        .mockRejectedValueOnce(INVALID_PATCH)
         .mockResolvedValueOnce({});
-      mockReadNamespacedSecret.mockResolvedValue(
-        convergedSecret(client, "my-secret", { key: "old" }),
-      );
+      const fresh = convergedSecret(client, "my-secret", { key: "old" });
+      fresh.metadata.resourceVersion = "43";
+      mockReadNamespacedSecret.mockResolvedValue(fresh);
 
       await expect(
         client.upsertSecret(
@@ -1222,6 +1321,11 @@ describe("KubernetesClient", () => {
         path: string;
         value?: any;
       }>;
+      expect(retryBody[0]).toEqual({
+        op: "test",
+        path: "/metadata/resourceVersion",
+        value: "43",
+      });
       expect(retryBody.find((op) => op.path === "/data")?.value).toEqual(
         encodeData({ key: "new" }),
       );

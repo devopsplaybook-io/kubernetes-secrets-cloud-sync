@@ -1119,6 +1119,88 @@ describe("SecretSync", () => {
       expect(callB?.[5]).toBeUndefined();
     });
 
+    it("bypasses the data-hash fast path every Nth cycle when configured", async () => {
+      mockGetNamespaceSyncRequests.mockResolvedValue([
+        {
+          namespace: "default",
+          annotations: [
+            { provider: "alibaba-kms", secretNames: ["secret-a"] },
+          ],
+        },
+      ]);
+      mockSourceA.fetchSecret.mockResolvedValue({
+        provider: "alibaba-kms",
+        secretName: "secret-a",
+        data: { key: "value" },
+      });
+      const known = {
+        namespace: "default",
+        name: "cloudsync-secret-a",
+        sourceName: "secret-a",
+        labels: {
+          "app.kubernetes.io/managed-by": "kubernetes-secrets-cloud-sync",
+        },
+        dataHash: "abcd",
+        resourceVersion: "7",
+      };
+      mockListManagedSecrets.mockResolvedValue([known]);
+
+      const sync = new SecretSync(
+        mockK8sClient as unknown as KubernetesClient,
+        [mockSourceA],
+        createMockConfig(false, {
+          SYNC_FULL_VERIFY_EVERY_N_CYCLES: 2,
+        } as Partial<Config>) as Config,
+      );
+
+      await sync.runSync();
+      await sync.runSync();
+      await sync.runSync();
+
+      expect(mockUpsertSecret).toHaveBeenCalledTimes(3);
+      expect(mockUpsertSecret.mock.calls[0][5]).toEqual(known);
+      expect(mockUpsertSecret.mock.calls[1][5]).toBeUndefined();
+      expect(mockUpsertSecret.mock.calls[2][5]).toEqual(known);
+    });
+
+    it("runs a full verification on the first cycle when N is 1", async () => {
+      mockGetNamespaceSyncRequests.mockResolvedValue([
+        {
+          namespace: "default",
+          annotations: [
+            { provider: "alibaba-kms", secretNames: ["secret-a"] },
+          ],
+        },
+      ]);
+      mockSourceA.fetchSecret.mockResolvedValue({
+        provider: "alibaba-kms",
+        secretName: "secret-a",
+        data: { key: "value" },
+      });
+      mockListManagedSecrets.mockResolvedValue([
+        {
+          namespace: "default",
+          name: "cloudsync-secret-a",
+          dataHash: "abcd",
+          resourceVersion: "7",
+        },
+      ]);
+
+      const sync = new SecretSync(
+        mockK8sClient as unknown as KubernetesClient,
+        [mockSourceA],
+        createMockConfig(false, {
+          SYNC_FULL_VERIFY_EVERY_N_CYCLES: 1,
+        } as Partial<Config>) as Config,
+      );
+      const result = await sync.runSync();
+
+      expect(result.errors).toBe(0);
+      expect(mockUpsertSecret).toHaveBeenCalledTimes(1);
+      expect(mockUpsertSecret.mock.calls[0][5]).toBeUndefined();
+      expect(mockListManagedSecrets).not.toHaveBeenCalled();
+    });
+
     it("lists managed secrets once per cycle and reuses it for cleanup", async () => {
       mockGetNamespaceSyncRequests.mockResolvedValue([
         {
