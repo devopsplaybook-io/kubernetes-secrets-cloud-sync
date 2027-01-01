@@ -54,6 +54,7 @@ export class SecretSync {
     string,
     SecretSource
   >();
+  private cycleCount = 0;
 
   constructor(
     k8sClient: KubernetesClient,
@@ -86,12 +87,22 @@ export class SecretSync {
     );
   }
 
+  private isFullVerifyCycle(config: Config, cycleCount: number): boolean {
+    const parsed = Number(config.SYNC_FULL_VERIFY_EVERY_N_CYCLES);
+    if (!Number.isFinite(parsed) || parsed < 1) {
+      return false;
+    }
+    return cycleCount % Math.floor(parsed) === 0;
+  }
+
   private async runCycle(
     startedAt: number,
     rootSpan: Span | undefined,
     config: Config,
   ): Promise<SyncRunResult> {
     logger.info("Starting sync cycle");
+    this.cycleCount += 1;
+    const fullVerify = this.isFullVerifyCycle(config, this.cycleCount);
 
     const cycleTimeoutSeconds = this.getCycleTimeoutSeconds(config);
     const controller = new AbortController();
@@ -403,15 +414,21 @@ export class SecretSync {
         phase = "write secrets";
         const knownByKey = new Map<string, ManagedSecret>();
         if (upsertTargets.size > 0 && !signal.aborted) {
-          try {
-            for (const secret of await loadManagedSecrets()) {
-              knownByKey.set(`${secret.namespace}/${secret.name}`, secret);
-            }
-          } catch (error) {
-            if (!signal.aborted) {
-              logger.warn(
-                `Failed to list managed Secrets; falling back to a GET per target: ${toError(error).message}`,
-              );
+          if (fullVerify) {
+            logger.info(
+              "Full verification cycle: bypassing the data-hash fast path for managed Secrets",
+            );
+          } else {
+            try {
+              for (const secret of await loadManagedSecrets()) {
+                knownByKey.set(`${secret.namespace}/${secret.name}`, secret);
+              }
+            } catch (error) {
+              if (!signal.aborted) {
+                logger.warn(
+                  `Failed to list managed Secrets; falling back to a GET per target: ${toError(error).message}`,
+                );
+              }
             }
           }
         }

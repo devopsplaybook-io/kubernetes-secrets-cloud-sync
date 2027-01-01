@@ -289,8 +289,11 @@ export class KubernetesClient {
    * different controller instance require the same adoption annotation.
    *
    * Updates are sent as RFC 6902 JSON Patch operations guarded by a
-   * `test /metadata/resourceVersion`, so unrelated labels/annotations survive
-   * and a concurrent writer causes a conflict that is retried, not overwritten.
+   * `test /metadata/resourceVersion`, so unrelated labels/annotations survive.
+   * A failed `test` returns HTTP 422 (not 409); when the Secret's
+   * resourceVersion changed the Secret is re-read, ownership re-asserted and
+   * the patch retried once comparing actual data. An unchanged or deleted
+   * Secret surfaces the error instead of overwriting it.
    */
   async upsertSecret(
     namespace: string,
@@ -316,8 +319,9 @@ export class KubernetesClient {
     // Seed ownership/change detection from the per-cycle metadata LIST: when
     // this instance already manages the Secret and recorded a data hash, a
     // per-Secret GET is unnecessary. The resourceVersion test still guards the
-    // write, and a conflict re-reads the Secret before retrying. Unknown,
-    // foreign, adopted and legacy (no data-hash) names keep the GET-first flow.
+    // write, and a failed test (HTTP 422) or 409 re-reads the Secret before
+    // retrying. Unknown, foreign, adopted and legacy (no data-hash) names keep
+    // the GET-first flow.
     if (
       known &&
       known.namespace === namespace &&
@@ -614,6 +618,42 @@ export class KubernetesClient {
           signal,
         );
       }
+      if (statusCode === 422) {
+        // A failed RFC 6902 `test /metadata/resourceVersion` op returns 422
+        // (reason=Invalid), not 409. Only retry when the Secret's
+        // resourceVersion actually moved; an unchanged Secret means a genuine
+        // invalid patch, and a deleted Secret is not recreated here.
+        const expectedResourceVersion = existing.metadata?.resourceVersion;
+        if (expectedResourceVersion === undefined) {
+          throw error;
+        }
+        const current = await this.getSecret(
+          namespace,
+          k8sSecretName,
+          parentSpan,
+          signal,
+        );
+        if (
+          !current ||
+          current.metadata?.resourceVersion === expectedResourceVersion
+        ) {
+          throw error;
+        }
+        logger.warn(
+          `Conflict updating secret ${namespace}/${k8sSecretName} (HTTP 422, resourceVersion changed since read); re-reading and retrying once`,
+        );
+        return await this.retryPatchWithFreshSecret(
+          namespace,
+          k8sSecretName,
+          sourceName,
+          current,
+          encodedData,
+          hash,
+          keyCount,
+          parentSpan,
+          signal,
+        );
+      }
       if (statusCode !== 409) {
         throw error;
       }
@@ -622,7 +662,7 @@ export class KubernetesClient {
       // metadata. The resourceVersion test in the patch prevents overwriting
       // changes made by other writers between reads.
       logger.warn(
-        `Conflict updating secret ${namespace}/${k8sSecretName}; re-reading and retrying once`,
+        `Conflict updating secret ${namespace}/${k8sSecretName} (HTTP 409); re-reading and retrying once`,
       );
       const fresh = await this.getSecret(
         namespace,
@@ -642,13 +682,7 @@ export class KubernetesClient {
           signal,
         );
       }
-      const retriedOwnership = this.assertOwnership(
-        namespace,
-        k8sSecretName,
-        sourceName,
-        fresh,
-      );
-      return await this.applyPatch(
+      return await this.retryPatchWithFreshSecret(
         namespace,
         k8sSecretName,
         sourceName,
@@ -656,12 +690,46 @@ export class KubernetesClient {
         encodedData,
         hash,
         keyCount,
-        retriedOwnership === "adopted",
         parentSpan,
         signal,
-        "compare",
       );
     }
+  }
+
+  /**
+   * Re-assert ownership on a freshly read Secret and retry the patch once,
+   * comparing actual data instead of trusting any cached hash.
+   */
+  private async retryPatchWithFreshSecret(
+    namespace: string,
+    k8sSecretName: string,
+    sourceName: string,
+    fresh: k8s.V1Secret,
+    encodedData: Record<string, string>,
+    hash: string,
+    keyCount: number,
+    parentSpan?: Span,
+    signal?: AbortSignal,
+  ): Promise<UpsertResult> {
+    const retriedOwnership = this.assertOwnership(
+      namespace,
+      k8sSecretName,
+      sourceName,
+      fresh,
+    );
+    return await this.applyPatch(
+      namespace,
+      k8sSecretName,
+      sourceName,
+      fresh,
+      encodedData,
+      hash,
+      keyCount,
+      retriedOwnership === "adopted",
+      parentSpan,
+      signal,
+      "compare",
+    );
   }
 
   private async applyPatch(
@@ -711,8 +779,8 @@ export class KubernetesClient {
   ): PatchOperation[] {
     // RFC 6902 JSON Patch: per-key `add` only touches the members this
     // controller owns, so foreign labels/annotations are preserved. The
-    // resourceVersion test makes a concurrent writer fail the patch instead of
-    // silently losing its change.
+    // resourceVersion test makes a concurrent writer fail the patch with HTTP
+    // 422 instead of silently losing its change.
     const ops: PatchOperation[] = [];
 
     const desiredLabels: Record<string, string> = {
@@ -1060,7 +1128,9 @@ export class KubernetesClient {
 
     const statusCode = this.getErrorStatusCode(error);
     if (statusCode !== undefined) {
-      // 429 and 5xx are retryable; 400/401/403/404/409/422 are not.
+      // 429 and 5xx are retryable; 400/401/403/404/409/422 are not. The 422
+      // from a failed patch `test` op is handled explicitly by
+      // updateExistingSecret, not by this generic retry loop.
       return statusCode === 429 || (statusCode >= 500 && statusCode <= 599);
     }
 

@@ -53,6 +53,7 @@ export class Config implements ConfigOTelInterface {
   public ORPHAN_CLEANUP_MAX_DELETIONS: number | string = 50;
   public SYNC_FETCH_CONCURRENCY = 4;
   public SYNC_WRITE_CONCURRENCY = 4;
+  public SYNC_FULL_VERIFY_EVERY_N_CYCLES = 0;
   public SYNC_ALLOWED_PARTIAL_FAILURES = 0;
   public SYNC_CYCLE_TIMEOUT_SECONDS = 300;
   public SYNC_MAX_SECRETS_PER_ANNOTATION: number | string = 100;
@@ -186,6 +187,7 @@ export class Config implements ConfigOTelInterface {
     setIfSet("ORPHAN_CLEANUP_MAX_DELETIONS");
     setBoundedIntIfSet("SYNC_FETCH_CONCURRENCY", 4, 1, 32);
     setBoundedIntIfSet("SYNC_WRITE_CONCURRENCY", 4, 1, 32);
+    setBoundedIntIfSet("SYNC_FULL_VERIFY_EVERY_N_CYCLES", 0, 0, 1000);
     setBoundedIntIfSet("SYNC_ALLOWED_PARTIAL_FAILURES", 0, 0, 10000);
     setBoundedIntIfSet("SYNC_CYCLE_TIMEOUT_SECONDS", 300, 1, 7200);
     setBoundedIntIfSet("SYNC_MAX_SECRETS_PER_ANNOTATION", 100, 1, 1000);
